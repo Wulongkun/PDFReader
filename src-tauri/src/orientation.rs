@@ -9,10 +9,25 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// 检测算法版本：升级检测逻辑时递增，旧版本的缓存会自动失效重新判定。
+const CACHE_VERSION: u32 = 2;
+
 /// 排版方向编码：1 = 竖排，0 = 横排，-1 = 无法判定（也缓存，避免反复检测同一本无法判定的书）。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrientationCache {
+    /// 缓存格式/检测算法版本；旧文件缺省为 0。
+    #[serde(default)]
+    pub version: u32,
     pub entries: HashMap<String, i8>,
+}
+
+impl Default for OrientationCache {
+    fn default() -> Self {
+        Self {
+            version: CACHE_VERSION,
+            entries: HashMap::new(),
+        }
+    }
 }
 
 impl OrientationCache {
@@ -29,8 +44,15 @@ impl OrientationCache {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("读取排版缓存失败：{}", path.display()))?;
-        let cache = serde_json::from_str(&text)
+        let mut cache: OrientationCache = serde_json::from_str(&text)
             .with_context(|| format!("解析排版缓存失败：{}", path.display()))?;
+        if cache.version < CACHE_VERSION {
+            // 检测算法已升级：清空旧结果（可能存在把竖排误判成横排的缓存），重新判定。
+            let old = cache.version;
+            cache.entries.clear();
+            cache.version = CACHE_VERSION;
+            eprintln!("[orientation] 检测算法版本升级（{old} -> {CACHE_VERSION}），已清空旧排版缓存");
+        }
         Ok(cache)
     }
 

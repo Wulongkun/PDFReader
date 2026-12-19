@@ -25,11 +25,11 @@ pub struct OpenedPdf {
     pub name: String,
 }
 
-/// 后台扫描件规范化完成后的通知载荷：规范化后的 PDF 路径 + data URL。
+/// 后台扫描件规范化完成后的通知载荷：规范化后的临时 PDF 路径（不再通过事件发超大 base64）。
 #[derive(serde::Serialize, Clone)]
 struct NormalizedPdf {
     path: String,
-    data_url: String,
+    normalized_path: String,
 }
 
 /// 弹出原生文件选择框，返回选中文件的路径与名称（不读字节，大文件秒开）。
@@ -82,24 +82,38 @@ fn open_pdf_impl(app: &tauri::AppHandle, path: &str, name: &str) -> OpenedPdf {
     append_log(&format!("打开 PDF：{name}（{path}，{size} 字节）"));
 
     // 修复扫描版 PDF 的 1-bit /Decode [1 0] 图像被渲染成黑色的问题，放到后台执行：
-    // 解压/展开/重压缩整页位图属于 CPU 密集操作，不阻塞打开；规范化后字节若有变化，
-    // 通过事件通知前端用规范化后的字节重新加载（无此类图像的 PDF 不会发事件）。
+    // 解压/展开/重压缩整页位图属于 CPU 密集操作，不阻塞打开；延迟一小段时间错开首屏
+    // 文件读取与页面渲染，规范化结果写入临时文件后通知前端用二进制接口读取（避免超大
+    // base64 事件把主线程/内存打满）。无此类图像的 PDF 不会发事件。
     let app2 = app.clone();
     let emit_path = path.to_string();
     let emit_path_notify = emit_path.clone();
+    // 大文件读取/首屏渲染更耗时，按体积顺延规范化开始时间，避免与首屏抢 CPU/磁盘。
+    let delay_ms = 1200u64.saturating_add((size / (48 * 1024 * 1024)) * 900);
     tauri::async_runtime::spawn(async move {
-        let maybe_changed = tauri::async_runtime::spawn_blocking(move || {
+        // 让首屏先完成打开与渲染，避免与首帧解析/渲染争抢 CPU 与磁盘。
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let maybe_normalized_path = tauri::async_runtime::spawn_blocking(move || {
             let bytes = std::fs::read(&emit_path).ok()?;
             let normalized = reader::normalize_scanned_pdf(&bytes).ok()?;
-            (normalized != bytes).then_some(normalized)
+            if normalized == bytes {
+                return None;
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "pdfreader-norm-{}-{}.pdf",
+                std::process::id(),
+                next_temp_id()
+            ));
+            std::fs::write(&tmp, &normalized).ok()?;
+            Some(tmp.to_string_lossy().into_owned())
         })
         .await;
-        if let Ok(Some(normalized)) = maybe_changed {
+        if let Ok(Some(normalized_path)) = maybe_normalized_path {
             let _ = app2.emit(
                 "pdf-normalized",
                 NormalizedPdf {
                     path: emit_path_notify,
-                    data_url: reader::to_data_url(&normalized),
+                    normalized_path,
                 },
             );
         }
@@ -139,6 +153,25 @@ pub async fn read_pdf_range(path: String, begin: u64, end: u64) -> Result<tauri:
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).map_err(|e| format!("读取字节区间失败：{e}"))?;
     Ok(tauri::ipc::Response::new(buf))
+}
+
+/// 删除后台扫描件规范化生成的临时 PDF（仅允许删除临时目录里的 pdfreader-norm-* 文件）。
+#[tauri::command]
+pub fn remove_temp_file(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let in_temp = p.starts_with(std::env::temp_dir());
+    if in_temp && name.starts_with("pdfreader-norm-") {
+        let _ = std::fs::remove_file(&p);
+    }
+    Ok(())
+}
+
+/// 规范化临时文件的唯一序号，避免同进程多次打开同名文件互相覆盖。
+fn next_temp_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 返回 PDF 文件字节长度，供前端构造 `PDFDataRangeTransport`。

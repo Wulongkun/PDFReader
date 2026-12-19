@@ -40,6 +40,7 @@ pub fn run() {
             ui::commands::take_pending_open_file,
             ui::commands::read_pdf,
             ui::commands::read_pdf_range,
+            ui::commands::remove_temp_file,
             ui::commands::pdf_file_size,
             ui::commands::get_library,
             ui::commands::add_books_dialog,

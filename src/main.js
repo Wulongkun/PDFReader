@@ -7,6 +7,11 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 const invoke = window.__TAURI__?.core?.invoke;
 const $ = (id) => document.getElementById(id);
 
+// 流畅模式（低配电脑）：由 index.html 首屏脚本按硬件/本地设置预先加在 <html> 上。
+const PERF_KEY = 'perf-mode';
+const rootEl = document.documentElement;
+let perfMode = rootEl.classList.contains('perf');
+
 const state = {
   pdfDoc: null,
   name: '',
@@ -21,6 +26,8 @@ const state = {
   tocPage: 0,             // 双栏目录当前页（0-based）
   tocPages: 1,            // 双栏目录总页数
   vp1Cache: [],           // 各页 scale=1 视口缓存（页面尺寸恒定，避免重建时异步取页导致闪白）
+  vp1Fetched: new Set(),  // 已实际上报过真实 viewport 的页索引（其余先用首页尺寸占位，后台校正）
+  _layoutEpoch: 0,        // 页面布局代次：异步视口校正发现代次变化即放弃
   zooming: false,         // 缩放手势进行中（期间跳过懒渲染、不清理页面，避免闪白）
   zoomAnchor: null,       // 缩放锚点：鼠标下的页 + 页内分数(0..1)，缩放时保持该 PDF 点不动
   zoomAnchorClient: null, // 锚点在视口中的位置（跟随鼠标缩放）
@@ -28,18 +35,105 @@ const state = {
   pro: false,             // 是否已激活 Pro（解锁导出三件套）
   sidebarPinned: false,   // 悬浮翻译栏是否固定（固定后点击 PDF 画布不收起）
   highlightOn: true,      // 高亮开关（跨会话记忆）：false 时隐藏当前列/行高亮
+  renderedPages: new Set(), // 当前已渲染（占用画布内存）的页面索引
+  _openEpoch: 0,          // 打开文档代次：快速连续打开时丢弃过期的异步结果
+  _indicatorPage: -1,     // 上次写入页码指示的页码（用于跳过滚动时的重复 DOM 写入）
+  _indicatorTotal: -1,
+  _firstDiagDone: false,
 };
 
-function setStatus(msg) {
-  $('status-text').textContent = msg || '';
-  $('status').classList.toggle('hidden', !msg);
-  // 状态徽章（横排为流内元素）出现/文本变化会改变工具栏内容宽度，
-  // 主动触发一次溢出重排：放不下时把低频按钮收进「更多」，给徽章腾位置。
-  if (typeof toolbarRelayout === 'function') toolbarRelayout();
+// 工具栏重排触发器（由 initToolbarOverflow 注入；阅读器显示时强制重排一次）。
+let requestToolbarRelayout = null;
+
+// ===== 全局提示气泡（Toast） =====
+// 悬浮在窗口底部居中，用 popover 进入顶层（modal 对话框打开时同样可见），
+// 不参与工具栏布局，也不会再挤压/折叠工具栏按钮。
+const statusState = { timer: null, hover: false, tone: '', text: '', defaultTimeout: 0 };
+
+function statusTone(text) {
+  if (/(失败|错误|无效|无法|未找到|未配置|缺少|尚未|请先|不支持|异常|超时|格式|未能)/.test(text)) return 'error';
+  if (/(完成|成功|已复制|已导出|已保存|已提取|已激活|已翻译|已生成|已更新)/.test(text)) return 'success';
+  if (/(正在|…|\.\.\.)/.test(text)) return 'progress';
+  return 'info';
 }
-// 由 initToolbarOverflow 注入；未初始化前为 null。
-let toolbarRelayout = null;
+
+function statusIcon(tone) {
+  if (tone === 'error') return '#icon-close';
+  if (tone === 'progress') return '#icon-reading';
+  return '#icon-check';
+}
+
+function hideStatus() {
+  clearTimeout(statusState.timer);
+  statusState.timer = null;
+  statusState.text = '';
+  statusState.tone = '';
+  const el = $('status');
+  if (!el) return;
+  el.classList.add('hidden');
+  if (typeof el.hidePopover === 'function') {
+    try { if (el.matches(':popover-open')) el.hidePopover(); } catch { /* 非 popover 环境忽略 */ }
+  }
+}
+
+function setStatus(msg, opts) {
+  const el = $('status');
+  if (!el) return;
+  const text = msg == null ? '' : String(msg).trim();
+  if (!text) { hideStatus(); return; }
+  const tone = (opts && opts.tone) || statusTone(text);
+  if (statusState.tone !== tone) {
+    el.classList.remove('info', 'success', 'error', 'progress');
+    el.classList.add(tone);
+    statusState.tone = tone;
+  }
+  const icon = $('status-icon');
+  if (icon) icon.setAttribute('href', statusIcon(tone));
+  const textEl = $('status-text');
+  if (textEl && textEl.textContent !== text) textEl.textContent = text;
+  if (el.classList.contains('hidden')) el.classList.remove('hidden');
+  if (typeof el.showPopover === 'function') {
+    try { if (!el.matches(':popover-open')) el.showPopover(); } catch { /* 非 popover 环境忽略 */ }
+  }
+  statusState.text = text;
+  const timeout = opts && opts.timeout != null
+    ? opts.timeout
+    : (tone === 'progress' ? 15000 : tone === 'error' ? 6500 : 3600);
+  statusState.defaultTimeout = timeout;
+  clearTimeout(statusState.timer);
+  statusState.timer = null;
+  if (timeout > 0 && !statusState.hover) {
+    statusState.timer = setTimeout(() => hideStatus(), timeout);
+  }
+}
+
 function setEnabled(ids, on) { ids.forEach((id) => { $(id).disabled = !on; }); }
+
+// 切换流畅模式：更新 <html> class、本地记忆、观察器边距，并释放/重绘受影响页面。
+function applyPerfMode(on, persist) {
+  perfMode = !!on;
+  rootEl.classList.toggle('perf', perfMode);
+  if (persist) {
+    try { localStorage.setItem(PERF_KEY, perfMode ? '1' : '0'); } catch { /* 忽略存储失败 */ }
+  }
+  const cb = $('cfg-perf-mode');
+  if (cb) cb.checked = perfMode;
+  createPageObserver();
+  if (perfMode && state.pdfDoc) {
+    // 开启时释放视野外页面已占用的画布内存；视野内页面保持不动，避免闪烁。
+    const vrect = $('viewer').getBoundingClientRect();
+    for (const i of [...state.renderedPages]) {
+      const wrap = state.pageEls && state.pageEls[i];
+      if (!wrap) continue;
+      const r = wrap.getBoundingClientRect();
+      const visible = state.rtl
+        ? (r.right >= vrect.left && r.left <= vrect.right)
+        : (r.bottom >= vrect.top && r.top <= vrect.bottom);
+      if (!visible) clearPage(i);
+    }
+  }
+  if (state.pdfDoc) refreshVisiblePages();
+}
 
 // 竖排浮动目录里的翻译进度条：翻译全文导出时后端逐段上报 { done, total }。
 function setTocProgress(done, total) {
@@ -171,6 +265,7 @@ function toggleHighlight() {
   if (btn) {
     btn.classList.toggle('active', state.highlightOn);
     btn.title = state.highlightOn ? '关闭高亮' : '打开高亮';
+    btn.setAttribute('aria-label', btn.title);
   }
   if (state.highlightOn) {
     refreshColCurrent();
@@ -250,35 +345,46 @@ function switchSettingsTab(name) {
 }
 
 
-function dataUrlToBytes(dataUrl) {
-  const b64 = dataUrl.split(',')[1];
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
-
-// 后台扫描件规范化完成后，用规范化后的字节重新加载当前文档（大文件黑块修复）。
-// 用 path 比对，避免切换文档后旧文档的后台结果覆盖新文档。
+// 后台扫描件规范化完成后，读取临时文件里的规范化 PDF 重新加载当前文档（大文件黑块修复）。
+// 用 path 比对，避免切换文档后旧文档的后台结果覆盖新文档；临时文件用完即删。
 {
   const listen = window.__TAURI__?.event?.listen;
   if (listen) {
     listen('pdf-normalized', async (e) => {
-      const payload = e.payload;
-      const dataUrl = payload && payload.data_url;
-      if (!state.pdfDoc || !dataUrl) return;
-      if (payload.path && payload.path !== state.path) return;
+      const payload = e.payload || {};
+      const normPath = payload.normalized_path;
+      const cleanup = () => {
+        if (normPath && invoke) invoke('remove_temp_file', { path: normPath }).catch(() => {});
+      };
+      if (!normPath) return;
+      if (!state.pdfDoc || (payload.path && payload.path !== state.path)) { cleanup(); return; }
       const page = state.pageNum;
+      const targetPath = state.path;
+      const oldDoc = state.pdfDoc;
       try {
         setStatus('正在应用扫描件优化…');
-        const bytes = dataUrlToBytes(dataUrl);
-        state.pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        const bytes = await invoke('read_pdf', { path: normPath });
+        if (!state.pdfDoc || state.path !== targetPath) { cleanup(); return; }
+        const docRef = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
+        if (!state.pdfDoc || state.path !== targetPath) {
+          try { docRef.destroy(); } catch { /* ignore */ }
+          cleanup();
+          return;
+        }
+        state.pdfDoc = docRef;
+        if (oldDoc && oldDoc !== docRef && typeof oldDoc.destroy === 'function') {
+          Promise.resolve(oldDoc.destroy()).catch(() => {});
+        }
         state.vp1Cache = [];
+        state.vp1Fetched.clear();
+        state._layoutEpoch++;
         await rebuildPages();
         if (page > 1) goTo(page); else updatePageIndicator(1);
-        setStatus('');
+        setStatus('扫描件优化已应用');
       } catch (err) {
         setStatus('扫描件优化失败：' + err);
+      } finally {
+        cleanup();
       }
     });
   }
@@ -350,47 +456,88 @@ function saveTocHeight(h) {
   try { localStorage.setItem(TOC_HEIGHT_KEY, String(h)); } catch { /* 忽略 */ }
 }
 
-// 自动检测书籍排版方向（横排/竖排）：采样前几页文本层，综合两种信号投票。
+// 自动检测书籍排版方向（横排/竖排）：采样若干页文本层，综合多种信号投票。
 // (1) 90° 旋转文字项：竖排 PDF 的文字项常带 90° 旋转（|b| > |a|）。
-// (2) 未旋转但竖排（字符正立、按列堆叠）的项：比较相邻文字项的坐标——
-//     同列内 Δy 显著而 Δx≈0 → 竖排；同行内 Δx 显著而 Δy≈0 → 横排；跨行/跨列的大跳自然偏向文档真实方向。
-// 返回 true=竖排 / false=横排 / null=无法判定（扫描件或文本太少）。
+// (2) 最近邻方向：每个正文项找距离最近的其它正文项——竖排文字的最近邻在上下
+//     （同列），横排文字的最近邻在左右（同行）。最近邻不依赖 PDF 内容流输出顺序，
+//     可避免竖排书内容流按行乱序输出时被误判为横排。
+// 返回 true=竖排 / false=横排 / null=无法判定（文本太少/信号混合，交给图像投影法）。
 async function detectVertical(doc) {
   if (!doc) return null;
-  // 跳过封面/扉页/序/目录等前置页（常横排或稀疏，会干扰正文方向），从第 6 页开始采样；
-  // 短文档（<6 页）无前置页，仍从头采样。
-  const start = doc.numPages >= 6 ? 6 : 1;
-  const end = Math.min(start + 4, doc.numPages);   // 最多 5 页
+  const n = doc.numPages;
+  // 采样页码：短文档从头采样；长文档在正文区间均匀取若干页（避开封面/目录等前置页）。
+  const samplePages = [];
+  if (n <= 6) {
+    for (let p = 1; p <= n; p++) samplePages.push(p);
+  } else {
+    const start = Math.max(6, Math.floor(n * 0.08));
+    const end = Math.min(n, Math.max(start + 1, Math.floor(n * 0.65)));
+    const count = Math.min(6, Math.max(2, end - start + 1));
+    for (let k = 0; k < count; k++) {
+      const p = Math.max(1, Math.min(n, Math.round(start + (end - start) * (k / Math.max(1, count - 1)))));
+      if (!samplePages.includes(p)) samplePages.push(p);
+    }
+    samplePages.sort((a, b) => a - b);
+  }
   let vert = 0, horiz = 0;
-  for (let p = start; p <= end; p++) {
+  let emptyPages = 0;
+  for (const p of samplePages) {
     try {
       const page = await doc.getPage(p);
       const tc = await page.getTextContent();
-      let prev = null;
-      for (const it of (tc && tc.items) || []) {
-        if (!('str' in it) || !it.str.trim()) continue;
-        const t = it.transform || [];
-        const a = t[0] || 0, b = t[1] || 0;
-        if (!a && !b) continue;
-        if (Math.abs(b) > Math.abs(a)) { vert++; prev = null; continue; }   // 90° 旋转 → 竖排
-        // 未旋转项：按相邻项坐标判断行进方向
-        const x = t[4] || 0, y = t[5] || 0;
-        const scale = Math.max(it.width || 0, it.height || 0, 1);   // 字号刻度，容错子像素抖动
-        if (prev) {
-          const dx = Math.abs(x - prev.x), dy = Math.abs(y - prev.y);
-          if (dy > dx * 2 && dy > scale * 0.3) vert++;       // 向下堆叠 → 竖排
-          else if (dx > dy * 2 && dx > scale * 0.3) horiz++; // 向右行进 → 横排
-        }
-        prev = { x, y };
+      const vp1 = page.getViewport({ scale: 1 });
+      // 排除页眉页脚，减少少量横排页眉对正文方向的干扰。
+      const items = bodyItems(extractTextItems(tc.items || []), vp1);
+      if (items.length < 4) {
+        // 连续多页无文字 → 很可能是扫描版；立即返回，避免打开时白解析多页。
+        emptyPages++;
+        if (emptyPages >= 2 && vert + horiz === 0) return null;
+        continue;
       }
+      emptyPages = 0;
+
+      // 信号 (1)：90° 旋转文字项，权重加倍（竖排 PDF 的强特征）。
+      let rot = 0;
+      for (const it of items) if (it.rotated) rot++;
+      if (rot > 0) vert += rot * 2;
+
+      // 信号 (2)：正文项的最近邻方向（排除旋转项，其包围盒几何不直观）。
+      const pts = items.filter((it) => !it.rotated).map((it) => ({
+        x: (it.x0 + it.x1) / 2,
+        y: it.y,
+        size: it.size || 8,
+      }));
+      // 抽样上限，避免超大文本层 O(n²) 过慢。
+      const stride = pts.length > 180 ? Math.ceil(pts.length / 180) : 1;
+      const sample = stride > 1 ? pts.filter((_, k) => k % stride === 0) : pts;
+      for (let i = 0; i < sample.length; i++) {
+        const a = sample[i];
+        let bestD2 = Infinity, bx = 0, by = 0;
+        for (let j = 0; j < sample.length; j++) {
+          if (i === j) continue;
+          const b = sample[j];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; bx = Math.abs(dx); by = Math.abs(dy); }
+        }
+        if (!Number.isFinite(bestD2) || bestD2 <= 0) continue;
+        const dist = Math.sqrt(bestD2);
+        if (dist > Math.max(a.size, 8) * 6) continue; // 孤立项（图注等）不计票
+        if (by > bx * 1.5) vert++;
+        else if (bx > by * 1.5) horiz++;
+      }
+      // 让出主线程，避免大文档打开时检测拖慢首屏。
+      await new Promise((r) => setTimeout(r, 0));
     } catch { /* 采样页失败则跳过 */ }
   }
   const total = vert + horiz;
   if (total < 30) return null;   // 文本太少（多为扫描件），无法可靠判定
   const ratio = vert / total;
-  if (ratio >= 0.6) return true;
-  if (ratio <= 0.4) return false;
-  return null;                   // 混合排版 / 不确定，交回手动设置
+  if (ratio >= 0.5) return true;
+  // 只有横排信号非常明确时才直接判横排；0.25~0.5 之间视为不确定，
+  // 交给扫描页投影再复核，避免把竖排误判成横排。
+  if (ratio <= 0.25) return false;
+  return null;
 }
 
 // ===== 扫描版（无文本层）排版方向检测：图像投影法 =====
@@ -434,10 +581,10 @@ function countRuns(profile, start, end, minInk) {
 
 // 单页投影检测：渲染 → 二值化 → 行/列墨迹投影 → 比较两轴连段数。
 async function detectVerticalByProjection(page) {
-  // 投影法低分辨率即可（最长边 ~1400px），比整页高质量 OCR 快得多。
+  // 投影法低分辨率即可（最长边 ~1400px），比整页高质量 OCR 快得多；流畅模式降到 1000px。
   const vp1 = page.getViewport({ scale: 1 });
   const maxEdge = Math.max(vp1.width, vp1.height);
-  const scale = Math.max(1, 1400 / maxEdge);
+  const scale = Math.max(1, (perfMode ? 1000 : 1400) / maxEdge);
   const canvas = await pageToCanvas(page, scale);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -455,6 +602,13 @@ async function detectVerticalByProjection(page) {
       if (gray[base + x] < th) { row[y]++; col[x]++; }
     }
   }
+  // 忽略贯穿整页的边框线 / 界行线：横贯整页的横线会让列投影的列缝连成一片，
+  // 纵贯整页的竖线会让行投影糊满，导致竖排古籍被误判（带边框时尤甚）。
+  const ruleRow = Math.max(1, W * 0.85);
+  const ruleCol = Math.max(1, H * 0.85);
+  for (let y = 0; y < H; y++) if (row[y] >= ruleRow) row[y] = 0;
+  for (let x = 0; x < W; x++) if (col[x] >= ruleCol) col[x] = 0;
+
   // 内容范围：去掉四周空白边距（避免页边距被误判成「连段」）。
   const rowTh = Math.max(3, H * 0.01 | 0), colTh = Math.max(3, W * 0.01 | 0);
   let top = 0, bottom = H - 1, left = 0, right = W - 1;
@@ -477,8 +631,10 @@ async function detectVerticalByProjection(page) {
   // 方向判定。夹批/眉批（评本）会在行方向额外制造大量墨迹段，使 rowRuns 虚高，
   // 因此「列投影分节数」本身是更可靠的竖排信号：横排书几乎不会出现 8 列以上的分节，
   // 而古籍半叶正文通常有 14~20 列（参见红楼梦三家评本 colRuns=18、rowRuns 却达 9~20）。
-  if (rowRuns >= 3 && rowRuns > colRuns * 2) return false;   // 行投影显著更多 → 横排
-  if (colRuns >= 8 && colRuns >= rowRuns) return true;       // 8 列以上且列数≥行段数 → 竖排
+  // 宽行距/大字本竖排可能只有 4~7 列，因此列数阈值放宽为 4 且显著多于行段数，
+  // 或 8 列以上且不少于行段数。
+  if (rowRuns >= 3 && rowRuns > colRuns * 1.8) return false;   // 行投影显著更多 → 横排
+  if (colRuns >= 4 && (colRuns >= rowRuns * 1.5 || (colRuns >= 8 && colRuns >= rowRuns))) return true;
   return null;                                               // 图文混合/不确定
 }
 
@@ -486,19 +642,37 @@ async function detectVerticalByProjection(page) {
 // 前置页（封面/目录/凡例/图咏/出版说明）常为横排或图文混排，会把方向带偏——若只取第一个有效页，
 // 一旦第 6 页是横排前置页就会误判（如红楼梦三家评本）。多采几页投票后，正文竖排自然胜出。
 // 稀疏/空白页会被 detectVerticalByProjection 判为 null 并跳过，不计票。
-async function detectVerticalScanned(doc) {
+async function detectVerticalScanned(doc, isCancelled) {
   if (!doc) return null;
   const n = doc.numPages;
-  // 短文档（<6 页）无前置页，逐页采样；长文档从第 6 页起每 4 页采一页，最多到第 80 页。
+  // 在正文区间均匀采样（短文档逐页少量采样；长文档避开前置页并覆盖中前部正文）。
   const pages = [];
-  if (n < 6) {
+  const want = perfMode ? 4 : 8;
+  if (n <= want) {
     for (let p = 1; p <= n; p++) pages.push(p);
   } else {
-    for (let p = 6; p <= Math.min(n, 80); p += 4) pages.push(p);
+    const start = Math.max(1, Math.floor(n * 0.08));
+    const end = Math.min(n, Math.max(start + 1, Math.floor(n * 0.68)));
+    for (let k = 0; k < want; k++) {
+      const p = Math.max(1, Math.min(n, Math.round(start + (end - start) * (k / Math.max(1, want - 1)))));
+      if (!pages.includes(p)) pages.push(p);
+    }
+    pages.sort((a, b) => a - b);
   }
 
   let vert = 0, horiz = 0;
+  // 后台扫描时避免与阅读器正在渲染/滚动抢夺主线程：等页面空闲再采样。
+  const waitForIdle = async () => {
+    for (let k = 0; k < 30; k++) {
+      if (isCancelled && isCancelled()) return false;
+      if (!scrollActive && !state.zooming && !renderRunning && renderPending.size === 0) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return true;
+  };
   for (let i = 0; i < pages.length; i++) {
+    if (isCancelled && isCancelled()) return null;
+    if (!(await waitForIdle())) return null;
     let verdict = null;
     try {
       const page = await doc.getPage(pages[i]);
@@ -512,6 +686,7 @@ async function detectVerticalScanned(doc) {
     const remaining = pages.length - i - 1;
     if (vert - horiz > remaining) return true;
     if (horiz - vert > remaining) return false;
+    await new Promise((r) => setTimeout(r, 0)); // 让出主线程
   }
   if (vert > horiz) return true;
   if (horiz > vert) return false;
@@ -523,25 +698,81 @@ const ORIENT_VERTICAL = 1, ORIENT_HORIZONTAL = 0, ORIENT_UNKNOWN = -1;
 
 // 解析一本书的排版方向：设置里的「排版方向」手动覆盖优先；自动模式下先读本地缓存
 // （导入/上次打开时已识别），未命中才现场检测并写回。
-// 返回 true=竖排 / false=横排 / null=无法判定。
+// 返回 { detected: true=竖排 / false=横排 / null=未判定, pending: 是否需要后台扫描页投影检测 }。
 async function resolveOrientation(path, doc) {
   // 设置里的「排版方向」手动覆盖优先，但**不写回**该书缓存：手动指定只是临时的全局覆盖，
   // 切回「自动」后仍按缓存 / 现场检测重新判定，而不是被之前手动选的方向「记住」。
   const setting = await loadOrientationSetting();
-  if (setting === 'vertical') return true;
-  if (setting === 'horizontal') return false;
+  if (setting === 'vertical') return { detected: true, pending: false };
+  if (setting === 'horizontal') return { detected: false, pending: false };
 
   // 自动：优先用本地缓存，未命中再现场检测并写回缓存。
   const cached = await invoke('get_orientation', { path }).catch(() => null);
-  if (cached === ORIENT_VERTICAL) return true;
-  if (cached === ORIENT_HORIZONTAL) return false;
-  if (cached === ORIENT_UNKNOWN) return null;
+  if (cached === ORIENT_VERTICAL) return { detected: true, pending: false };
+  if (cached === ORIENT_HORIZONTAL) return { detected: false, pending: false };
+  if (cached === ORIENT_UNKNOWN) return { detected: null, pending: false };
 
-  let detected = await detectVertical(doc);
-  if (detected === null) detected = await detectVerticalScanned(doc);
-  const code = detected === true ? ORIENT_VERTICAL : detected === false ? ORIENT_HORIZONTAL : ORIENT_UNKNOWN;
-  await invoke('set_orientation', { path, code }).catch(() => {});
-  return detected;
+  // 文本层检测只读少量页文本、速度很快；若无法判定（扫描页/混合排版），
+  // 不在打开阶段阻塞渲染整页做投影检测，先按横排显示，交给后台检测后再切换。
+  const detected = await detectVertical(doc);
+  if (detected !== null) {
+    const code = detected ? ORIENT_VERTICAL : ORIENT_HORIZONTAL;
+    invoke('set_orientation', { path, code }).catch(() => {});
+    return { detected, pending: false };
+  }
+  return { detected: null, pending: true };
+}
+
+// 应用排版方向结果（重新排布页面并保持当前页）；opts.page 指定保持显示的页。
+async function applyOrientationResult(rtl, opts) {
+  if (!state.pdfDoc) return;
+  const page = Math.max(1, Math.min((opts && opts.page) || state.pageNum || 1, state.pdfDoc.numPages));
+  state.rtl = !!rtl;
+  $('pdf-pages').classList.toggle('rtl', state.rtl);
+  document.body.classList.toggle('rtl', state.rtl);
+  $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
+  await applyTocPosition();
+  if (state.tocItems) renderToc(state.tocItems);
+  resetZoomState();
+  // 方向切换后重新按新的方向适应视口（横排适应宽度、竖排适应高度）。
+  const viewer = $('viewer');
+  const refVp = state.vp1Cache && (state.vp1Cache[page - 1] || state.vp1Cache[0]);
+  if (refVp) {
+    const fs = state.rtl
+      ? fitScaleForHeight(viewer.clientHeight, refVp.height)
+      : fitScaleFor(viewer.clientWidth, refVp.width);
+    if (fs != null) state.fitScale = fs;
+  }
+  await rebuildPages();
+  const wrap = state.pageEls[page - 1];
+  if (wrap) {
+    if (state.rtl) wrap.scrollIntoView({ inline: 'end', block: 'nearest', behavior: 'auto' });
+    else wrap.scrollIntoView({ block: 'start', behavior: 'auto' });
+  }
+  updatePageIndicator(page);
+  if (!opts || opts.cursor !== false) {
+    if (state.rtl) colAutoDetect(); else lineAutoDetect();
+  }
+}
+
+// 扫描页方向的后台投影检测：不阻塞打开，完成后写回缓存并在需要时切到竖排。
+function scheduleBackgroundOrientation(path, doc) {
+  const run = async () => {
+    if (!path || state.pdfDoc !== doc) return;
+    let detected = null;
+    try {
+      detected = await detectVerticalScanned(doc, () => state.pdfDoc !== doc);
+    } catch { return; }
+    if (state.pdfDoc !== doc) return;
+    const code = detected === true ? ORIENT_VERTICAL : detected === false ? ORIENT_HORIZONTAL : ORIENT_UNKNOWN;
+    invoke('set_orientation', { path, code }).catch(() => {});
+    if (detected === null) return;
+    if (state.rtl === detected) return; // 与当前显示一致，无需重排
+    await applyOrientationResult(detected, { notify: false });
+    setStatus(detected ? '已识别为竖排，切换为竖排阅读模式' : '已识别为横排，切换为横排阅读模式');
+  };
+  if (window.requestIdleCallback) window.requestIdleCallback(() => { run(); }, { timeout: 1500 });
+  else setTimeout(run, 400);
 }
 
 // ── 上次阅读页记忆 + 切换文档时清空旧画面 ──
@@ -565,10 +796,23 @@ function saveLastPageDebounced() {
 // 新文件期间短暂闪现（「打开新书时旧书一闪而过」）。
 function clearDocumentView() {
   renderPending.clear();
+  if (pageObserver) { try { pageObserver.disconnect(); } catch { /* ignore */ } }
   const container = $('pdf-pages');
   if (container) container.innerHTML = '';
   state.pageEls = [];
+  state.renderedPages.clear();
+  const oldDoc = state.pdfDoc;
   state.pdfDoc = null;
+  // 主动销毁旧文档，释放 PDF.js 的 worker 页缓存/内存，避免反复打开大 PDF 内存越积越多。
+  if (oldDoc && typeof oldDoc.destroy === 'function') {
+    try { Promise.resolve(oldDoc.destroy()).catch(() => {}); } catch { /* ignore */ }
+  }
+  state.vp1Cache = [];
+  state.vp1Fetched.clear();
+  state._layoutEpoch++;
+  state._indicatorPage = -1;
+  state._indicatorTotal = -1;
+  state._firstDiagDone = false;
   // 新打开 PDF 默认收起目录，不继承上一次的展开/收起状态。
   $('toc-panel').classList.add('collapsed');
 }
@@ -587,10 +831,9 @@ async function openPdf() {
   }
 }
 
-// 打开失败提示：书架模式下状态栏被隐藏，须回到书架顶部的提示行；否则用阅读器状态栏。
+// 打开失败提示：全局 Toast 在书架和阅读器下都可见。
 function reportOpenError(msg) {
-  if (document.body.classList.contains('shelf-mode')) shelfStatus(msg);
-  else setStatus(msg);
+  setStatus(msg);
 }
 
 // 用户手册：跳转在线指南页（外部浏览器打开，不再内置 PDF）。
@@ -603,6 +846,7 @@ function openManual() {
 // 加载并渲染一份 PDF：二进制读取 → PDF.js 解析 → 方向检测 → 重建页面。
 // 由 openPdf（对话框）与 openBook（书架点击）共用。
 async function loadPdfDocument(path, name) {
+  const epoch = ++state._openEpoch;
   flushLastPage();       // 记住上一文档的阅读页
   clearDocumentView();   // 立即清空旧画面，避免读取新文件期间旧 PDF 一闪而过
   // 立即切到阅读器并提示，避免停留在书架等待读取/解析（大文件打开时界面看似卡住）。
@@ -610,13 +854,19 @@ async function loadPdfDocument(path, name) {
   setStatus('正在打开…');
   // 二进制读取（ArrayBuffer），避免 base64 往返——大扫描件打开更快。
   const bytes = await invoke('read_pdf', { path });
-  await loadPdfData(new Uint8Array(bytes), path, name);
+  if (epoch !== state._openEpoch) return; // 期间又打开了别的文件，丢弃过期结果
+  await loadPdfData(new Uint8Array(bytes), path, name, epoch);
 }
 
 // 用已就绪的字节加载并渲染 PDF（openPdf / 书架共用）。
-async function loadPdfData(data, path, name) {
+async function loadPdfData(data, path, name, epoch) {
   clearDocumentView(); // 兜底清空旧画面（loadPdfDocument 已清过，幂等）
-  state.pdfDoc = await pdfjsLib.getDocument({ data }).promise;
+  const doc = await pdfjsLib.getDocument({ data }).promise;
+  if (epoch && epoch !== state._openEpoch) {
+    try { Promise.resolve(doc.destroy()).catch(() => {}); } catch { /* ignore */ }
+    return;
+  }
+  state.pdfDoc = doc;
   state.name = name;
   state.path = path;
   state.pageNum = 1;
@@ -637,6 +887,10 @@ async function loadPdfData(data, path, name) {
   state.lineCursor = null;
   state.tocItems = null;
   state.vp1Cache = [];
+  state.vp1Fetched.clear();
+  state._indicatorPage = -1;
+  state._indicatorTotal = -1;
+  state._firstDiagDone = false;
   $('toc-list').innerHTML = '';
   $('toc-generate').style.display = 'none';
   $('toc-hint').style.display = 'none';
@@ -655,8 +909,10 @@ async function loadPdfData(data, path, name) {
   // 清掉上一文档可能残留的缩放状态。
   resetZoomState();
 
-  // 判断横排/竖排：优先用本地缓存，未命中再现场检测（文本层旋转 + 扫描件投影），并写回缓存。
-  const detected = await resolveOrientation(path, state.pdfDoc);
+  // 判断横排/竖排：按本地缓存/文本层快速检测决定；扫描页投影检测放到后台，不阻塞打开。
+  const orient = await resolveOrientation(path, state.pdfDoc);
+  if (epoch && epoch !== state._openEpoch) return;
+  const detected = orient.detected;
   state.rtl = detected === true;
   $('pdf-pages').classList.toggle('rtl', state.rtl);
   document.body.classList.toggle('rtl', state.rtl); // 竖排时目录/翻译栏左右互换
@@ -675,8 +931,22 @@ async function loadPdfData(data, path, name) {
   showViewer();
 
   // 默认适应视口：常规竖排按宽度适应、古籍（RTL）按高度适应，横向连续阅读且无纵向滚动条。
-  const p1 = await state.pdfDoc.getPage(1);
+  const docRef = state.pdfDoc;
+  const totalPages = docRef.numPages;
+  const p1 = await docRef.getPage(1);
+  if (epoch && epoch !== state._openEpoch) return;
   const vp1 = p1.getViewport({ scale: 1 });
+  // 先用首页尺寸为全部页面建立占位视口（不等待逐页解析），首屏可立即布局与渲染；
+  // 其余页的真实尺寸在后台校正：绝大多数 PDF 各页同尺寸，占位准确，异形页会随后修正。
+  state.vp1Cache = new Array(totalPages).fill(vp1);
+  state.vp1Fetched = new Set([0]);
+  if (restorePage && restorePage > 1 && restorePage <= totalPages) {
+    try {
+      const rp = await docRef.getPage(restorePage);
+      state.vp1Cache[restorePage - 1] = rp.getViewport({ scale: 1 });
+      state.vp1Fetched.add(restorePage - 1);
+    } catch { /* 读取失败保持首页占位尺寸 */ }
+  }
   state.fitScale = state.rtl
     ? fitScaleForHeight($('viewer').clientHeight, vp1.height)
     : fitScaleFor($('viewer').clientWidth, vp1.width);
@@ -684,7 +954,7 @@ async function loadPdfData(data, path, name) {
 
   await rebuildPages();
   const viewer = $('viewer');
-  if (restorePage && restorePage > 1 && restorePage <= state.pdfDoc.numPages) {
+  if (restorePage && restorePage > 1 && restorePage <= docRef.numPages) {
     await jumpToPage(restorePage, false); // 直接定位到上次阅读页（无滑动动画）
   } else {
     if (state.rtl) {
@@ -698,28 +968,37 @@ async function loadPdfData(data, path, name) {
   }
   if (state.rtl) colAutoDetect();
   else lineAutoDetect();
+  // 扫描页/文本不足：后台做图像投影检测，识别出竖排时自动切换。
+  if (orient.pending && state.pdfDoc === docRef) scheduleBackgroundOrientation(path, docRef);
   setStatus(detected === true ? '检测到竖排排版，已切换竖排阅读模式'
-    : detected === null ? '未能识别排版方向，默认按横排显示；竖排古籍请在设置开启'
-    : '');
+    : detected === false || orient.pending ? ''
+    : '未能识别排版方向，默认按横排显示；竖排古籍请在设置开启');
 }
 
-const devicePixel = () => window.devicePixelRatio || 1;
+const devicePixel = () => {
+  const d = window.devicePixelRatio || 1;
+  // 流畅模式同时限制 DPR 上限，避免 2K/4K 屏上为大页面分配超大画布。
+  return perfMode ? Math.min(d, 1.5) : d;
+};
 
 // 渲染倍率上限：大页面（扫描书 / 长页）在 HiDPI 下按 devicePixelRatio 渲染会得到超大画布，
 // 部分 WebView2 / Chromium 会因此首帧合成成黑块（GPU 纹理上限）。限制画布长边不超过
 // MAX_RENDER_EDGE 设备像素，超出则按比例降低渲染倍率；小画布不受影响。
 const MAX_RENDER_EDGE = 4096;
+const MAX_RENDER_EDGE_PERF = 2200;
 function renderScale(cssW, cssH) {
   const d = devicePixel();
+  const maxEdge = perfMode ? MAX_RENDER_EDGE_PERF : MAX_RENDER_EDGE;
   const edge = Math.max(cssW, cssH) * d;
-  if (edge <= MAX_RENDER_EDGE) return d;
-  return Math.max(1, MAX_RENDER_EDGE / Math.max(cssW, cssH));
+  if (edge <= maxEdge) return d;
+  return Math.max(1, maxEdge / Math.max(cssW, cssH));
 }
 
 // 滚动中降清渲染：滚动时用低 DPR 快速出图（扫描页降分辨率几乎无感），
 // 停下后再把可见页高清重绘，避免渲染块把滚动动画卡掉帧、出现空白页追赶。
 let scrollActive = false;
 let scrollSettleTimer = null;
+let hdRefreshTimer = null;
 
 function markScrollActivity() {
   if (!scrollActive) scrollActive = true;
@@ -730,23 +1009,26 @@ function markScrollActivity() {
   }, 140);
 }
 
-// 滚动停止后：把当前可见页中「低清渲染」的标记为需高清重绘
-// （文本层按 CSS 倍率定位、不受 DPR 影响，无需重做）。
+// 滚动停止后：把当前可见页中「低清渲染」的重绘为高清
+// （仅检查已渲染页，避免每帧遍历整本文档的所有页面）。
 function refreshVisiblePages() {
   if (!state.pdfDoc || state.zooming) return;
   const scale = currentScale();
-  for (const i of visiblePageIndices()) {
+  const vrect = $('viewer').getBoundingClientRect();
+  for (const i of [...state.renderedPages]) {
     const wrap = state.pageEls && state.pageEls[i];
     if (!wrap || wrap.dataset.rendered !== '1' || wrap.dataset.rendering === '1') continue;
+    const r = wrap.getBoundingClientRect();
+    const visible = state.rtl
+      ? (r.right >= vrect.left && r.left <= vrect.right)
+      : (r.bottom >= vrect.top && r.top <= vrect.bottom);
+    if (!visible) continue;
     const renderedDpr = parseFloat(wrap.dataset.dpr || '0');
-    // 高清基准必须与 renderPageCanvas 里的 renderScale 一致：大页面受 MAX_RENDER_EDGE 限制，
-    // 实际高清 DPR 会低于 devicePixelRatio。若仍拿 devicePixel 当基准，会把「已渲染到上限」的页
-    // 误判成未高清而反复重绘；且重绘时画布尺寸不变 → 无 prev 过渡 → 白底一闪，滚动停止后
-    // 每次 settle 都闪一次（「闪好几下」）。这里用页面真实尺寸算 renderScale 作为基准。
     const vp1 = state.vp1Cache && state.vp1Cache[i];
     const fullD = vp1 ? renderScale(vp1.width * scale, vp1.height * scale) : devicePixel();
     if (renderedDpr >= fullD - 0.05) continue; // 已是高清，无需重绘
     delete wrap.dataset.rendered;
+    state.renderedPages.delete(i);
     enqueuePageRender(i);
   }
 }
@@ -792,30 +1074,28 @@ function syncRtlMinHeight() {
   container.style.minHeight = contentH > 0 ? contentH + 'px' : '';
 }
 
-// 为每一页创建占位容器（含正确尺寸的空 canvas），保证滚动条高度正确；
-// 实际像素渲染由 IntersectionObserver 在页进入视野时懒加载。
+// 为每一页创建占位容器（含正确 CSS 尺寸的 1×1 空 canvas），保证滚动条高度正确；
+// 实际像素由 IntersectionObserver 在页进入视野时懒加载——未渲染的页不占画布内存。
 async function rebuildPages(preRendered) {
   if (!state.pdfDoc) return;
   const container = $('pdf-pages');
-  pageObserver.disconnect();
+  if (pageObserver) pageObserver.disconnect();
 
   const n = state.pdfDoc.numPages;
+  const epoch = ++state._layoutEpoch;
   const scale = currentScale();
   logDiag(`[rebuild] scale=${scale} fitScale=${state.fitScale} state.scale=${state.scale} n=${n}`);
-  // 页面尺寸（scale=1 视口）恒定，缓存后重建可同步完成；
-  // 先取齐视口再清空容器，避免 innerHTML 清空后在异步取页期间画出空白（缩放提交时闪白）。
+  // 通常情况下 loadPdfData 已用首页尺寸初始化好占位缓存；兜底也只在必要时取首页视口，
+  // 不逐页等待（大文档上千页时逐页取会显著拖慢打开）。真实尺寸由后台补齐。
   if (!state.vp1Cache || state.vp1Cache.length !== n) {
-    state.vp1Cache = await Promise.all(
-      Array.from({ length: n }, (_, i) =>
-        state.pdfDoc.getPage(i + 1).then((p) => p.getViewport({ scale: 1 })),
-      ),
-    );
+    let vp1 = null;
+    try { vp1 = (await state.pdfDoc.getPage(1)).getViewport({ scale: 1 }); } catch { /* ignore */ }
+    state.vp1Cache = new Array(n).fill(vp1 || { width: 595, height: 842 });
+    state.vp1Fetched = new Set(vp1 ? [0] : []);
   }
   const vps = state.vp1Cache;
   const pre = preRendered || new Map();
 
-  // 文本层按 --scale-factor 定位，须与 canvas 的渲染倍率保持一致。
-  container.style.setProperty('--scale-factor', String(scale));
   // 页间距随缩放等比放大：让 transform 预览（整块等比缩放）与重绘布局完全一致，
   // 锚点换算 anchor.x/cur*target 才能精确成立，缩放时鼠标指向的内容不漂移。
   container.style.setProperty('--page-gap', (18 * scale) + 'px');
@@ -823,6 +1103,7 @@ async function rebuildPages(preRendered) {
   container.innerHTML = '';
   clearColHighlight(); // 页面重建会销毁高亮层，同步复位高亮状态（避免残留旧列）
   renderPending.clear(); // 页面已重建，清掉旧页面遗留的待渲染索引
+  state.renderedPages.clear();
   const frag = document.createDocumentFragment();
   state.pageEls = new Array(n);
   // 竖排古籍（RTL）：DOM 顺序反转——第 n 页在最左、第 1 页在最右；state.pageEls 仍按页码索引。
@@ -837,35 +1118,103 @@ async function rebuildPages(preRendered) {
     wrap.dataset.index = String(i);
 
     const canvas = document.createElement('canvas');
-    const d = renderScale(w, h);
-    canvas.width = Math.floor(w * d);
-    canvas.height = Math.floor(h * d);
+    // 懒分配：占位阶段用 1×1 位图，仅设置 CSS 尺寸（不分配整页像素内存）。
+    canvas.width = 1;
+    canvas.height = 1;
     canvas.style.width = w + 'px';
     canvas.style.height = h + 'px';
-
-    // 文本层覆盖在 canvas 上（透明文字，仅用于选择/复制）。
-    const textLayer = document.createElement('div');
-    textLayer.className = 'text-layer';
 
     // 已预渲染的页面直接填入清晰位图（提交缩放时无缝切换，避免闪白）。
     const bitmap = pre.get(i);
     if (bitmap) {
+      const d = renderScale(w, h);
+      canvas.width = Math.floor(w * d);
+      canvas.height = Math.floor(h * d);
       canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       wrap.dataset.rendered = '1';
       wrap.dataset.dpr = String(d); // 预渲染用的是完整 DPR，标记为高清
+      state.renderedPages.add(i);
     }
 
     wrap.appendChild(canvas);
-    wrap.appendChild(textLayer);
     frag.appendChild(wrap);
     state.pageEls[i] = wrap;
-    pageObserver.observe(wrap);
+    if (pageObserver) pageObserver.observe(wrap);
   });
   container.appendChild(frag);
   $('zoom-info').textContent = Math.round(scale * 100) + '%';
   syncRtlMinHeight();
   refreshColCurrent();
   refreshLineCurrent();
+  scheduleViewportHydration(epoch);
+}
+
+function isPageVisible(i) {
+  const wrap = state.pageEls && state.pageEls[i];
+  if (!wrap) return false;
+  const r = wrap.getBoundingClientRect();
+  const v = $('viewer').getBoundingClientRect();
+  return state.rtl
+    ? (r.right >= v.left && r.left <= v.right)
+    : (r.bottom >= v.top && r.top <= v.bottom);
+}
+
+// 异形页（尺寸与首页不同）后台校正后：更新画布 CSS 尺寸，必要时清掉旧位图按新尺寸重绘。
+function patchPageViewport(i, vp1) {
+  const wrap = state.pageEls && state.pageEls[i];
+  if (!wrap) return;
+  const scale = currentScale();
+  const canvas = wrap.querySelector('canvas');
+  if (!canvas) return;
+  const wasVisible = isPageVisible(i);
+  const hadBitmap = wrap.dataset.rendered === '1' || wrap.dataset.rendering === '1';
+  canvas.style.width = Math.floor(vp1.width * scale) + 'px';
+  canvas.style.height = Math.floor(vp1.height * scale) + 'px';
+  if (hadBitmap) {
+    clearPage(i);
+    if (wasVisible) enqueuePageRender(i);
+  }
+}
+
+// 后台逐页补齐真实视口尺寸：绝大多数 PDF 各页同尺寸，此时只更新缓存、不触碰 DOM；
+// 异形页才修正占位尺寸。分块让出主线程，避免打开大文档后持续卡顿。
+async function hydrateViewports(epoch) {
+  const doc = state.pdfDoc;
+  if (!doc || !state.vp1Cache || state.vp1Cache.length !== doc.numPages) return;
+  const n = doc.numPages;
+  const pending = [];
+  for (let i = 0; i < n; i++) if (!state.vp1Fetched.has(i)) pending.push(i);
+  if (!pending.length) return;
+  const limit = perfMode ? 2 : 4;
+  let cursor = 0;
+  let processed = 0;
+  const workers = Array.from({ length: Math.min(limit, pending.length) }, async () => {
+    while (cursor < pending.length) {
+      if (epoch !== state._layoutEpoch || state.pdfDoc !== doc) return;
+      const i = pending[cursor++];
+      if (state.vp1Fetched.has(i)) continue; // 渲染该页时已顺带补齐
+      try {
+        const page = await doc.getPage(i + 1);
+        const vp = page.getViewport({ scale: 1 });
+        if (epoch !== state._layoutEpoch || state.pdfDoc !== doc) return;
+        state.vp1Fetched.add(i);
+        const prev = state.vp1Cache[i];
+        if (prev && Math.abs(prev.width - vp.width) < 0.5 && Math.abs(prev.height - vp.height) < 0.5) continue;
+        state.vp1Cache[i] = vp;
+        state._metricsFor = null;
+        patchPageViewport(i, vp);
+      } catch { /* 单页读取失败忽略 */ }
+      processed++;
+      if ((processed & 31) === 0) await new Promise((r) => setTimeout(r, 0));
+    }
+  });
+  await Promise.all(workers);
+}
+
+function scheduleViewportHydration(epoch) {
+  const run = () => { if (epoch === state._layoutEpoch) hydrateViewports(epoch); };
+  if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 600 });
+  else setTimeout(run, 0);
 }
 
 // 渲染第 i 页（0-based）的 canvas 位图。
@@ -873,12 +1222,22 @@ async function renderPageCanvas(i) {
   const wrap = state.pageEls && state.pageEls[i];
   if (!wrap || wrap.dataset.rendered === '1' || wrap.dataset.rendering === '1') return;
   wrap.dataset.rendering = '1';
+  const token = (wrap._renderToken || 0) + 1;
+  wrap._renderToken = token;
   let renderErr = null;
+  let myTask = null;
   try {
     const canvas = wrap.querySelector('canvas');
     const page = await state.pdfDoc.getPage(i + 1);
+    if (wrap._renderToken !== token) return; // 页面已离开视野/被清理，放弃本次渲染
     const scale = currentScale();
     const viewport = page.getViewport({ scale });
+    // 渲染时顺带得到该页真实尺寸，补进视口缓存，减少后台逐页解析的工作。
+    if (state.vp1Cache && state.vp1Cache.length > i && !state.vp1Fetched.has(i) && scale > 0) {
+      state.vp1Fetched.add(i);
+      state.vp1Cache[i] = { width: viewport.width / scale, height: viewport.height / scale };
+      state._metricsFor = null;
+    }
     // 滚动中用低 DPR 渲染（更快，扫描页几乎无感），停下后 refreshVisiblePages 会高清重绘。
     const d = renderScale(viewport.width, viewport.height);
     const effD = (scrollActive && !state.zooming) ? Math.min(d, 1) : d;
@@ -886,9 +1245,7 @@ async function renderPageCanvas(i) {
     const H = Math.floor(viewport.height * effD);
 
     // 升级重绘（可见画布上已有旧位图，典型如滚动中的低清图 → 停止后的高清图）：
-    // 先渲染到离屏画布，完成后再一次性贴回可见画布。若直接画在可见画布上，PDF.js 分块渲染
-    // 会逐块刷新，低清→高清过渡时出现「扫描线式」闪屏；离屏 + 末尾原子 blit 只切一帧，
-    // 期间可见画布一直保留旧位图，不闪白。首帧（无旧位图）仍直接画在可见画布上，让内容尽快出现。
+    // 先渲染到离屏画布，完成后再一次性贴回可见画布，避免低清→高清过渡时出现逐块刷新闪屏。
     const upgrade = canvas.width > 1 && canvas.height > 1 && !!wrap.dataset.dpr;
     const target = upgrade ? document.createElement('canvas') : canvas;
     target.width = W;
@@ -898,12 +1255,16 @@ async function renderPageCanvas(i) {
       canvas.style.height = Math.floor(viewport.height) + 'px';
     }
     const ctx = target.getContext('2d');
-    // 先铺白底：部分 WebView2 会把「透明画布」合成成黑色块（类似 0×0 画布黑块问题），
-    // 铺一层白底可避免大画布首帧出现黑屏。
+    // 先铺白底：部分 WebView2 会把「透明画布」合成成黑色块，铺白底可避免大画布首帧黑屏。
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);
     ctx.setTransform(effD, 0, 0, effD, 0, 0);
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    const task = page.render({ canvasContext: ctx, viewport });
+    myTask = task;
+    wrap._renderTask = task;
+    await task.promise;
+    if (wrap._renderTask === task) wrap._renderTask = null;
+    if (wrap._renderToken !== token) return; // 渲染期间被清理，丢弃结果
 
     // 升级重绘：把离屏成品一次性贴回可见画布（同步、原子，无中间态）。
     if (upgrade) {
@@ -915,17 +1276,27 @@ async function renderPageCanvas(i) {
     }
     wrap.dataset.rendered = '1';
     wrap.dataset.dpr = String(effD); // 记录本页当前渲染用的 DPR，供 refresh 判断是否需高清重绘
+    state.renderedPages.add(i);
+    if (effD < d) {
+      // 低清结果在滚动停止后才完成时，补一次高清重绘检查。
+      clearTimeout(hdRefreshTimer);
+      hdRefreshTimer = setTimeout(() => { if (!scrollActive) refreshVisiblePages(); }, 220);
+    }
   } catch (err) {
-    renderErr = String((err && err.message) || err);
+    if (wrap._renderToken === token) renderErr = String((err && err.message) || err);
   } finally {
-    delete wrap.dataset.rendering;
+    if (myTask && wrap._renderTask === myTask) wrap._renderTask = null;
+    if (wrap._renderToken === token) delete wrap.dataset.rendering;
   }
-  // 诊断（仅第一页）：统计暗像素占比，判断内容是否真的被画出来
-  // （≈0=只有白底没画出内容；≈5%=正常；≈95%=整页反相成黑图），
-  // 连同画布尺寸 / DPR / WebGL / 渲染错误写入本地日志，用于定位「大页面打开黑屏」。
-  if (i === 0) logFirstPageDiag(wrap, renderErr);
+  // 诊断（仅第一页、每份文档首次渲染）：判断内容是否真的被画出来，写入本地日志
+  // 用于定位「大页面打开黑屏」。其余重绘不再重复采样/写日志，减少开销。
+  if (i === 0 && wrap._renderToken === token && !state._firstDiagDone) {
+    state._firstDiagDone = true;
+    logFirstPageDiag(wrap, renderErr);
+  }
 }
 
+let _webglSupport = null;
 // 第一页渲染诊断：把关键信息写入 `%APPDATA%/PDFReader/diag.log`（不显示在界面上）。
 async function logFirstPageDiag(wrap, renderErr) {
   try {
@@ -950,80 +1321,48 @@ async function logFirstPageDiag(wrap, renderErr) {
       edge = px(Math.min(4, S - 1), Math.min(4, S - 1));
       center = px(S >> 1, S >> 1);
     } catch { /* getImageData 可能失败，忽略 */ }
-    const webgl = !!document.createElement('canvas').getContext('webgl');
+    if (_webglSupport === null) {
+      try { _webglSupport = !!document.createElement('canvas').getContext('webgl'); } catch { _webglSupport = false; }
+    }
+    const webgl = _webglSupport;
     const pct = samples ? (100 * dark / samples).toFixed(1) : '0';
     const msg = `[诊断] name=${state.name} size=${w}x${h} dpr=${devicePixel().toFixed(2)} webgl=${webgl} dark=${dark}/${samples}(${pct}%) edge=(${edge}) center=(${center}) renderErr=${renderErr || 'none'}`;
     if (invoke) { try { await invoke('log_diag', { msg }); } catch { /* 忽略日志写入失败 */ } }
   } catch { /* 诊断本身出错时静默忽略 */ }
 }
 
-// 为第 i 页构建可选中的文本层（透明文字覆盖在 canvas 上，仅用于选择/复制）。
-// 扫描页 getTextContent 为空，得到空层，自然不可选择——这正是「先支持非扫描 PDF」。
-async function renderTextLayer(i) {
-  const wrap = state.pageEls && state.pageEls[i];
-  if (!wrap || wrap.dataset.textLayer === '1' || wrap.dataset.textBuilding === '1') return;
-  wrap.dataset.textBuilding = '1';
-  const token = (wrap._tlToken || 0) + 1;
-  wrap._tlToken = token;
-  const layer = wrap.querySelector('.text-layer');
-  try {
-    const page = await state.pdfDoc.getPage(i + 1);
-    const scale = currentScale();
-    const viewport = page.getViewport({ scale });
-    const textContent = await page.getTextContent();
-    if (wrap._tlToken !== token) return; // 期间已被清理，放弃
-    const tl = new pdfjsLib.TextLayer({
-      textContentSource: textContent,
-      container: layer,
-      viewport,
-    });
-    wrap._textLayer = tl;
-    await tl.render();
-    if (wrap._tlToken !== token) { try { tl.cancel(); } catch { /* ignore */ } return; }
-    wrap.dataset.textLayer = '1';
-  } catch (err) {
-    // 空层（扫描页 / 失败 / 已取消）均按完成处理，避免反复重试。
-    if (wrap._tlToken === token) wrap.dataset.textLayer = '1';
-  } finally {
-    if (wrap._tlToken === token) delete wrap.dataset.textBuilding;
-  }
-}
-
-// 页面进入视野时渲染 canvas 与文本层。
+// 页面进入视野时渲染 canvas。
+// 注：PDF 文本层已移除——本应用的文本层不可选中/不可复制，提取文字直接读取 PDF.js
+// textContent，不再为每页构建上千个隐藏 span（低配机滚动明显更流畅）。
 async function renderPageAt(i) {
   if (!state.pageEls || !state.pageEls[i]) return;
   // 缩放手势期间整页跳过渲染：缩小会一次性露出多页，逐页画 canvas（主线程重活）会让
-  // rAF 动画掉帧、高刷屏尤为明显（一卡一卡）。新露出的页面先显示占位白块，提交缩放时
-  // 由 observer 重新触发（state.zooming 已复位）统一重渲染，手感优先。
+  // rAF 动画掉帧；新露出的页面先显示占位白块，提交缩放后由 observer 重新触发统一重渲染。
   if (state.zooming) return;
   await renderPageCanvas(i);
-  await renderTextLayer(i);
 }
 
-// 页面远离视野时清空其位图与文本层以释放内存（占位尺寸保留）。
+// 页面远离视野时清空其位图以释放内存（占位尺寸保留）。
 function clearPage(i) {
   renderPending.delete(i);
   const wrap = state.pageEls && state.pageEls[i];
   if (!wrap) return;
+  // 取消进行中的渲染，避免页已离开视野仍占用 CPU。
+  wrap._renderToken = (wrap._renderToken || 0) + 1;
+  const task = wrap._renderTask;
+  if (task) { try { task.cancel(); } catch { /* ignore */ } wrap._renderTask = null; }
+  delete wrap.dataset.rendering;
 
-  // 位图
-  if (wrap.dataset.rendered === '1') {
-    const canvas = wrap.querySelector('canvas');
-    // 归零到 1×1 而非 0×0：部分 WebView2 会把 0×0 画布合成成黑色块，
-    // 导致滚动时页面下方出现黑块；1×1 透明位图缩放后仍透出白色背景。
+  const canvas = wrap.querySelector('canvas');
+  if (canvas && (canvas.width > 1 || canvas.height > 1)) {
+    // 归零到 1×1 而非 0×0：部分 WebView2 会把 0×0 画布合成成黑色块；
+    // 1×1 透明位图缩放后仍透出白色背景，且立即释放整页像素内存。
     canvas.width = 1;
     canvas.height = 1;
-    delete wrap.dataset.rendered;
   }
-
-  // 文本层
-  wrap._tlToken = (wrap._tlToken || 0) + 1; // 使进行中的构建失效
-  const tl = wrap._textLayer;
-  if (tl) { try { tl.cancel(); } catch { /* ignore */ } wrap._textLayer = null; }
-  const layer = wrap.querySelector('.text-layer');
-  if (layer) layer.textContent = '';
-  delete wrap.dataset.textLayer;
-  delete wrap.dataset.textBuilding;
+  delete wrap.dataset.rendered;
+  delete wrap.dataset.dpr;
+  state.renderedPages.delete(i);
 }
 
 // 渲染队列：滚动/缩放时页面进入视野，不立即并发渲染（多页同时画 canvas 会让滚动掉帧），
@@ -1078,21 +1417,29 @@ function pickRenderTarget() {
   return best;
 }
 
-// 页面进入「视野 ± 一个半视口」时入队渲染，离开时释放。
-const pageObserver = new IntersectionObserver(
-  (entries) => {
-    // 缩放手势期间完全跳过懒渲染/清理：transform 预览每帧都在改变页面的视觉位置，观察器会
-    // 随之每帧触发、无谓地入队又清空（拖慢预览动画）；提交后由 commitZoom 统一重建可见页，
-    // 观察器届时（state.zooming 已复位）再恢复工作。
-    if (state.zooming) return;
-    for (const e of entries) {
-      const i = Number(e.target.dataset.index);
-      if (e.isIntersecting) enqueuePageRender(i);
-      else clearPage(i);
-    }
-  },
-  { root: $('viewer'), rootMargin: '150% 150%' },
-);
+// 页面进入「视野 + 预加载边距」时入队渲染，离开时释放；流畅模式缩小预加载边距省内存。
+function onPageIntersect(entries) {
+  // 缩放手势期间完全跳过懒渲染/清理：transform 预览每帧都在改变页面的视觉位置，
+  // 观察器会随之每帧触发；提交后由 commitZoom 统一重建可见页。
+  if (state.zooming) return;
+  for (const e of entries) {
+    const i = Number(e.target.dataset.index);
+    if (e.isIntersecting) enqueuePageRender(i);
+    else clearPage(i);
+  }
+}
+
+let pageObserver = null;
+function createPageObserver() {
+  if (!window.IntersectionObserver) return;
+  if (pageObserver) { try { pageObserver.disconnect(); } catch { /* ignore */ } }
+  const margin = perfMode ? '60% 60%' : '100% 120%';
+  pageObserver = new IntersectionObserver(onPageIntersect, { root: $('viewer'), rootMargin: margin });
+  if (state.pageEls && state.pageEls.length) {
+    for (const el of state.pageEls) if (el) pageObserver.observe(el);
+  }
+}
+createPageObserver();
 
 // 竖排古籍（RTL）模式的当前页：页面从右往左排列，读数位置取视口右缘。
 function rtlCurrentPage() {
@@ -1164,11 +1511,24 @@ function updatePageIndicator(forcePage) {
     current = Math.min(lo + 1, n);
   }
   state.pageNum = current;
-  $('page-input').value = current;
-  $('page-total').textContent = '/ ' + state.pdfDoc.numPages;
+  const total = state.pdfDoc.numPages;
+  const pageChanged = state._indicatorPage !== current;
+  if (!forcePage && !pageChanged && state._indicatorTotal === total) return;
+  state._indicatorPage = current;
+  state._indicatorTotal = total;
+  const inputEl = $('page-input');
+  if (inputEl && document.activeElement !== inputEl) inputEl.value = String(current);
+  const totalEl = $('page-total');
+  const totalText = '/ ' + total;
+  if (totalEl && totalEl.textContent !== totalText) totalEl.textContent = totalText;
   highlightToc(current);
   saveLastPageDebounced(); // 滚动/翻页稳定后记住当前页，下次打开直接跳回
 }
+
+// 目录高亮缓存：目录重渲染时清空，避免每次页码变化都重新 querySelectorAll + 遍历。
+let tocRowEls = [];
+let tocActiveIndex = -1;
+function resetTocHighlightCache() { tocRowEls = []; tocActiveIndex = -1; }
 
 // 高亮目录中当前页对应的条目（最后一个页码 <= 当前页的项）。
 function highlightToc(current) {
@@ -1181,8 +1541,10 @@ function highlightToc(current) {
     if (p + 1 <= current) active = i;
     else break;
   }
-  const rows = $('toc-list').querySelectorAll('.toc-item');
-  rows.forEach((r, i) => r.classList.toggle('active', i === active));
+  if (active === tocActiveIndex) return;
+  tocActiveIndex = active;
+  if (!tocRowEls.length) tocRowEls = [...$('toc-list').querySelectorAll('.toc-item')];
+  tocRowEls.forEach((r, i) => r.classList.toggle('active', i === active));
 }
 
 // 页面跳转滑动：固定时长（约 260ms）缓动到目标位置——无论跨多少页都只滑一小段，
@@ -1322,6 +1684,7 @@ function blitPageBitmap(i, scale, bmp) {
   canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
   wrap.dataset.rendered = '1';
   wrap.dataset.dpr = String(d);
+  state.renderedPages.add(i);
 }
 
 // 把所有页的布局尺寸推进到倍率 scale（不重建 DOM，只改画布 CSS 尺寸 + 清文本层）。
@@ -1329,9 +1692,9 @@ function blitPageBitmap(i, scale, bmp) {
 // 位图或收尾的 enqueuePageRender（结束后）换成新倍率高清位图；无位图的页保持 1×1 空白。
 function rescalePages(scale) {
   const container = $('pdf-pages');
-  container.style.setProperty('--scale-factor', String(scale));
   container.style.setProperty('--page-gap', (18 * scale) + 'px');
   renderPending.clear();
+  state.renderedPages.clear();
   const vps = state.vp1Cache;
   for (let i = 0; i < state.pageEls.length; i++) {
     const wrap = state.pageEls[i];
@@ -1339,7 +1702,6 @@ function rescalePages(scale) {
     const h = vps[i].height * scale;
     const canvas = wrap.querySelector('canvas');
     const hadBitmap = wrap.dataset.rendered === '1';
-    if (wrap.dataset.textLayer === '1' || wrap.dataset.textBuilding === '1') clearTextLayerOnly(i);
     if (!hadBitmap) {
       canvas.width = 1;
       canvas.height = 1;
@@ -1348,19 +1710,6 @@ function rescalePages(scale) {
     canvas.style.width = Math.floor(w) + 'px';
     canvas.style.height = Math.floor(h) + 'px';
   }
-}
-
-// 仅清空第 i 页的文本层（缩放期间保留画布位图用于拉伸占位）。
-function clearTextLayerOnly(i) {
-  const wrap = state.pageEls && state.pageEls[i];
-  if (!wrap) return;
-  wrap._tlToken = (wrap._tlToken || 0) + 1;
-  const tl = wrap._textLayer;
-  if (tl) { try { tl.cancel(); } catch { /* ignore */ } wrap._textLayer = null; }
-  const layer = wrap.querySelector('.text-layer');
-  if (layer) layer.textContent = '';
-  delete wrap.dataset.textLayer;
-  delete wrap.dataset.textBuilding;
 }
 
 // 复位缩放相关状态（打开新文档 / 适应宽度 / 手势收尾时调用）。
@@ -1547,6 +1896,8 @@ async function renderToOffscreen(pageNo, scale) {
   off.width = Math.floor(viewport.width * d);
   off.height = Math.floor(viewport.height * d);
   const ctx = off.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, off.width, off.height);
   ctx.setTransform(d, 0, 0, d, 0, 0);
   await page.render({ canvasContext: ctx, viewport }).promise;
   return off;
@@ -1759,11 +2110,19 @@ async function fitWidth() {
   if (!state.pdfDoc) return;
   resetZoomState();
   const viewer = $('viewer');
+  function hasValidVp(v) { return !!(v && v.width > 0 && v.height > 0); }
   // 以画面中心的页面为基准适应（而非第 1 页）：不同页尺寸可能不同，中心页才代表当前视口。
   const centerIdx = viewportCenterPage() - 1;
-  const vp1 = (state.vp1Cache && state.vp1Cache[centerIdx])
-    ? state.vp1Cache[centerIdx]
-    : (await state.pdfDoc.getPage(centerIdx + 1)).getViewport({ scale: 1 });
+  let vp1 = state.vp1Cache && state.vp1Cache[centerIdx];
+  if (!hasValidVp(vp1) || !state.vp1Fetched.has(centerIdx)) {
+    try {
+      vp1 = (await state.pdfDoc.getPage(centerIdx + 1)).getViewport({ scale: 1 });
+      state.vp1Cache[centerIdx] = vp1;
+      state.vp1Fetched.add(centerIdx);
+      state._metricsFor = null;
+    } catch { /* 获取失败则用现有缓存 */ }
+  }
+  if (!hasValidVp(vp1)) return;
   // 古籍（RTL）按高度适应，其余按宽度适应。
   const fs = state.rtl
     ? fitScaleForHeight(viewer.clientHeight, vp1.height)
@@ -2532,12 +2891,15 @@ async function extractPages(withOcr) {
       pagesBlocks[i] = [];
       if (withOcr || cloud) ocrPages.push(i);
     }
+    // 每处理几页让出主线程，避免大文档提取时界面完全卡死（低配机尤其明显）。
+    if ((i & 3) === 3) await new Promise((r) => setTimeout(r, 0));
   }
 
   if (ocrPages.length) {
     let done = 0;
     setStatus(`正在识别页面… 0 / ${ocrPages.length}`);
-    const results = await mapWithConcurrency(ocrPages, 4, async (pageIdx) => {
+    const ocrLimit = perfMode ? 2 : 4;
+    const results = await mapWithConcurrency(ocrPages, ocrLimit, async (pageIdx) => {
       const page = await state.pdfDoc.getPage(pageIdx + 1);
       const scale = ocrScale(page); // 本地 OCR 包围盒换算用（cloud 时无包围盒，不依赖它）
       const { dataUrl: png } = await pageToOcrImage(page, cloud);
@@ -3880,6 +4242,7 @@ function createTocItem(it) {
 function renderToc(items) {
   const list = $('toc-list');
   list.innerHTML = '';
+  resetTocHighlightCache();
   if (!items.length) {
     const d = document.createElement('div');
     d.className = 'toc-hint';
@@ -3895,12 +4258,14 @@ function renderToc(items) {
   const frag = document.createDocumentFragment();
   for (const it of items) frag.appendChild(createTocItem(it));
   list.appendChild(frag);
+  highlightToc(state.pageNum || 1);
 }
 
 // 双栏模式：先渲染到测量页测出每页容量（flex-wrap 自动换行），再分成多页渲染。
 function renderTocDouble(items) {
   const list = $('toc-list');
   list.innerHTML = '';
+  resetTocHighlightCache();
   const measure = document.createElement('div');
   measure.className = 'toc-sheet';
   for (const it of items) measure.appendChild(createTocItem(it));
@@ -3931,8 +4296,10 @@ function renderTocDouble(items) {
     }
     state.tocPages = pages.length;
     state.tocPage = 0;
+    resetTocHighlightCache();
     updateTocPager();
     list.scrollLeft = 0;
+    highlightToc(state.pageNum || 1);
   });
 }
 
@@ -4011,9 +4378,26 @@ async function translate() {
   $('translation').innerHTML = '大模型思考中…';
   $('btn-copy').disabled = true;
 
-  // 流式接收增量译文，实时刷新显示（边生成边出字，观感更快）。
+  // 流式接收增量译文，节流刷新显示（逐 chunk 重渲染整篇 Markdown 开销很大，长译文会卡顿）。
   let acc = '';
   let firstChunk = false;
+  let renderTimer = null;
+  let lastRenderAt = 0;
+  const flushTranslation = () => {
+    if (!firstChunk) return;
+    lastRenderAt = performance.now();
+    const el = $('translation');
+    el.innerHTML = renderMarkdown(acc);
+    el.scrollTop = el.scrollHeight;
+  };
+  const scheduleTranslationRender = () => {
+    if (renderTimer) return;
+    const wait = Math.max(0, 80 - (performance.now() - lastRenderAt));
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      flushTranslation();
+    }, wait);
+  };
   const listen = window.__TAURI__?.event?.listen;
   const unlisten = listen
     ? await listen('translate-chunk', (e) => {
@@ -4024,8 +4408,7 @@ async function translate() {
           $('translation').innerHTML = '';
         }
         acc += e.payload || '';
-        $('translation').innerHTML = renderMarkdown(acc);
-        $('translation').scrollTop = $('translation').scrollHeight;
+        scheduleTranslationRender();
       })
     : null;
 
@@ -4038,11 +4421,15 @@ async function translate() {
       },
     });
     const finalText = result.translated_text || acc;
+    // 流式渲染节流计时器还在等待时取消，直接渲染最终结果。
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+    firstChunk = true;
     $('translation').innerHTML = renderMarkdown(finalText);
     $('translation').classList.remove('muted');
     $('btn-copy').disabled = false;
     setStatus('翻译完成');
   } catch (err) {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
     setStatus('翻译失败：' + err);
   } finally {
     if (unlisten) unlisten();
@@ -4126,6 +4513,8 @@ async function openSettings() {
   if (groupGrid) groupGrid.classList.add('hidden');
   const joinBtn = $('btn-join-group');
   if (joinBtn) { const jbSpan = joinBtn.querySelector('span'); if (jbSpan) jbSpan.textContent = '加群交流'; }
+  const perfCb = $('cfg-perf-mode');
+  if (perfCb) perfCb.checked = perfMode;
   switchSettingsTab('model'); // 每次打开回到「模型配置」
   $('settings').showModal();
 }
@@ -4168,21 +4557,10 @@ async function saveConfig() {
     await applyTocPosition(); // 目录位置可能变化，更新 body class
     // 若已打开文档，按新的排版方向设置即时重排并回到当前页。
     if (state.pdfDoc) {
-      const page = state.pageNum;
-      const detected = await resolveOrientation(state.path, state.pdfDoc);
-      state.rtl = detected === true;
-      $('pdf-pages').classList.toggle('rtl', state.rtl);
-      document.body.classList.toggle('rtl', state.rtl);
-      $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
-      // 目录里数字是否转汉字随排版方向变化，已加载目录则重渲染。
-      if (state.tocItems) renderToc(state.tocItems);
-      await rebuildPages();
-      const wrap = state.pageEls[page - 1];
-      if (wrap) {
-        if (state.rtl) wrap.scrollIntoView({ inline: 'end', block: 'nearest', behavior: 'auto' });
-        else wrap.scrollIntoView({ block: 'start', behavior: 'auto' });
-      }
-      updatePageIndicator(page);
+      const docRef = state.pdfDoc;
+      const orient = await resolveOrientation(state.path, docRef);
+      await applyOrientationResult(orient.detected === true, { page: state.pageNum });
+      if (orient.pending && state.pdfDoc === docRef) scheduleBackgroundOrientation(state.path, docRef);
     }
     setStatus('设置已保存');
   } catch (err) {
@@ -4261,11 +4639,15 @@ function toggleReadingMode() {
 // 展开翻译栏（点击「提取文字」/「翻译」时自动弹出），并退出阅读模式。
 // 悬浮态浮在 PDF 上展开、不改画布布局；横排/左侧目录则取消 reading 的隐藏。
 function showSidebar() {
+  const wasReading = document.body.classList.contains('reading');
   $('sidebar').classList.remove('collapsed');
   document.body.classList.remove('reading');
   $('btn-reading').classList.remove('active');
   if (isFloatingSidebar()) {
     document.body.classList.add('sidebar-open');
+  } else if (wasReading && state.pdfDoc && state.fitScale) {
+    // 横排/左侧目录下翻译栏参与布局（占宽度）：从阅读模式展开后需重新适应宽度。
+    refitAfterResize();
   }
 }
 
@@ -4306,51 +4688,51 @@ function showViewer() {
     const m = document.querySelector('main');
     if (m) { m.classList.remove('view-in'); void m.offsetWidth; m.classList.add('view-in'); }
     thumbQueue.length = 0; // 丢弃待生成封面（卡片即将重建），避免与正文加载抢资源
+    // 工具栏从 display:none 恢复显示后需要重新计算一次溢出收纳。
+    if (typeof requestToolbarRelayout === 'function') requestAnimationFrame(() => requestToolbarRelayout());
   }
 }
 
-// 书架顶部的临时提示（工具栏状态栏在书架模式下隐藏，错误须在此显示）。
+// 书架里的临时提示统一走全局 Toast（书架和阅读器下都可见）。
 function shelfStatus(msg) {
-  const el = $('shelf-status');
-  if (!el) return;
-  el.textContent = msg || '';
-  if (msg) {
-    clearTimeout(shelfStatus._t);
-    shelfStatus._t = setTimeout(() => { el.textContent = ''; }, 4000);
-  }
+  setStatus(msg);
 }
 
 // 渲染整个书架：书架区（根或文件夹内）+ 最近阅读 + 收藏。
 async function renderShelf() {
   try {
     const lib = await invoke('get_library');
-    favSet = new Set(lib.favorites || []);
-
-    const inFolder = !!currentFolder;
-    let shelfEntries = lib.books || [];
-    if (inFolder) {
-      const fc = await invoke('list_folder', { path: currentFolder });
-      shelfEntries = (fc && fc.entries) || [];
-    }
-    renderGrid('shelf-grid', shelfEntries, { showStar: true, showRemove: !inFolder, sortable: !inFolder });
-    $('shelf-empty').textContent = inFolder
-      ? '此文件夹内没有 PDF 或子文件夹。'
-      : '书架还是空的，点击「添加书籍」或「添加文件夹」开始整理。';
-    $('shelf-empty').classList.toggle('hidden', shelfEntries.length > 0);
-    renderBreadcrumb();
-
-    const recent = lib.recent || [];
-    renderGrid('recent-grid', recent.map((r) => ({ path: r.path, name: r.name, is_folder: false })), { showStar: true, showRemove: true, removeRecent: true });
-    $('recent-section').classList.toggle('hidden', recent.length === 0);
-
-    const favs = (lib.favorites || []).map((path) => ({ path, name: nameFromPath(path), is_folder: false }));
-    renderGrid('fav-grid', favs, { showStar: true });
-    $('fav-section').classList.toggle('hidden', favs.length === 0);
+    await refreshFromLibrary(lib);
   } catch (err) {
     $('shelf-empty').classList.remove('hidden');
     $('shelf-empty').textContent = '读取书架失败：' + err;
   }
   updateShelfTitle();
+}
+
+// 用后端返回的 Library 刷新书架界面（书架/最近阅读/收藏三块）。
+async function refreshFromLibrary(lib) {
+  favSet = new Set(lib.favorites || []);
+  const inFolder = !!currentFolder;
+  let shelfEntries = lib.books || [];
+  if (inFolder) {
+    const fc = await invoke('list_folder', { path: currentFolder });
+    shelfEntries = (fc && fc.entries) || [];
+  }
+  renderGrid('shelf-grid', shelfEntries, { showStar: true, showRemove: !inFolder, sortable: !inFolder });
+  $('shelf-empty').textContent = inFolder
+    ? '此文件夹内没有 PDF 或子文件夹。'
+    : '书架还是空的，点击「添加书籍」或「添加文件夹」开始整理。';
+  $('shelf-empty').classList.toggle('hidden', shelfEntries.length > 0);
+  renderBreadcrumb();
+
+  const recent = lib.recent || [];
+  renderGrid('recent-grid', recent.map((r) => ({ path: r.path, name: r.name, is_folder: false })), { showStar: true, showRemove: true, removeRecent: true });
+  $('recent-section').classList.toggle('hidden', recent.length === 0);
+
+  const favs = (lib.favorites || []).map((path) => ({ path, name: nameFromPath(path), is_folder: false }));
+  renderGrid('fav-grid', favs, { showStar: true });
+  $('fav-section').classList.toggle('hidden', favs.length === 0);
 }
 
 function renderGrid(id, entries, opts) {
@@ -4479,9 +4861,11 @@ function renderBookCard(entry, opts) {
   if (opts.showStar && !entry.is_folder) {
     const star = document.createElement('button');
     star.className = 'fav-star';
-    star.title = '收藏';
+    const fav = favSet.has(entry.path);
+    star.title = fav ? '取消收藏' : '收藏';
+    star.setAttribute('aria-label', star.title);
     star.innerHTML = '<svg class="icon"><use href="#icon-star"/></svg>';
-    star.classList.toggle('on', favSet.has(entry.path));
+    star.classList.toggle('on', fav);
     star.addEventListener('click', (e) => { e.stopPropagation(); toggleFavorite(entry.path); });
     card.appendChild(star);
   }
@@ -4518,6 +4902,17 @@ function renderBreadcrumb() {
 }
 
 // 书架标题随滚动切换：书架 → 最近阅读 → 收藏（某区块顶部越过书架头即切换）。
+// rAF 节流 + 状态去重，避免滚动时每帧多次触发布局读取与 DOM 写入。
+let shelfTitleRaf = 0;
+let shelfTitleLastKey = '';
+function scheduleUpdateShelfTitle() {
+  if (shelfTitleRaf) return;
+  shelfTitleRaf = requestAnimationFrame(() => {
+    shelfTitleRaf = 0;
+    updateShelfTitle();
+  });
+}
+
 function updateShelfTitle() {
   const body = document.querySelector('.shelf-body');
   if (!body) return;
@@ -4532,13 +4927,17 @@ function updateShelfTitle() {
     if (!s.el || s.el.classList.contains('hidden')) continue;
     if (s.el.getBoundingClientRect().top <= bodyTop + 1) cur = s;
   }
+  const showCrumb = cur.text === '书架';
+  const key = `${cur.text}|${cur.icon}|${showCrumb ? (currentFolder || '') : ''}`;
+  if (key === shelfTitleLastKey) return;
+  shelfTitleLastKey = key;
   const textEl = $('shelf-title-text');
   const iconEl = $('shelf-title-icon');
   if (textEl) textEl.textContent = cur.text;
   if (iconEl) iconEl.setAttribute('href', '#' + cur.icon);
   // 仅在书架根（标题为「书架」）显示子目录面包屑；滚到「最近阅读/收藏」时隐藏。
   const bc = $('shelf-breadcrumb');
-  if (bc) bc.classList.toggle('hidden', cur.text !== '书架');
+  if (bc) bc.classList.toggle('hidden', !showCrumb);
 }
 
 function enterFolder(path) {
@@ -4569,16 +4968,39 @@ async function addFolder() {
   } catch (err) { shelfStatus('添加失败：' + err); }
 }
 async function removeBook(path) {
-  try { await invoke('remove_book', { path }); renderShelf(); }
-  catch (err) { shelfStatus('移除失败：' + err); }
+  try {
+    const lib = await invoke('remove_book', { path });
+    await refreshFromLibrary(lib);
+    updateShelfTitle();
+  } catch (err) { shelfStatus('移除失败：' + err); }
 }
 async function removeRecentEntry(path) {
-  try { await invoke('remove_recent', { path }); renderShelf(); }
-  catch (err) { shelfStatus('移除失败：' + err); }
+  try {
+    const lib = await invoke('remove_recent', { path });
+    await refreshFromLibrary(lib);
+    updateShelfTitle();
+  } catch (err) { shelfStatus('移除失败：' + err); }
 }
 async function toggleFavorite(path) {
-  try { await invoke('toggle_favorite', { path }); renderShelf(); }
-  catch (err) { shelfStatus('收藏失败：' + err); }
+  try {
+    const lib = await invoke('toggle_favorite', { path });
+    favSet = new Set(lib.favorites || []);
+    const isOn = favSet.has(path);
+    // 原地更新星标，避免整页重建书架和重新加载全部封面。
+    document.querySelectorAll('.shelf-card').forEach((card) => {
+      if (card.dataset.path !== path) return;
+      const star = card.querySelector('.fav-star');
+      if (star) {
+        star.classList.toggle('on', isOn);
+        star.title = isOn ? '取消收藏' : '收藏';
+      }
+    });
+    // 只刷新「收藏」区（新增/移除一张卡片）。
+    const favs = (lib.favorites || []).map((p) => ({ path: p, name: nameFromPath(p), is_folder: false }));
+    renderGrid('fav-grid', favs, { showStar: true });
+    $('fav-section').classList.toggle('hidden', favs.length === 0);
+    updateShelfTitle();
+  } catch (err) { shelfStatus('收藏失败：' + err); }
 }
 
 // ===== 排版方向后台预识别 =====
@@ -4686,10 +5108,24 @@ async function pumpThumbQueue() {
   thumbBusy = true;
   try {
     while (thumbQueue.length) {
-      await renderThumb(thumbQueue.shift());
+      const cover = thumbQueue.shift();
+      if (cover && cover.isConnected) await renderThumb(cover);
+      // 流畅模式在每张封面之间让出一帧，避免连续解码把界面卡住。
+      if (perfMode && thumbQueue.length) await new Promise((r) => requestAnimationFrame(r));
     }
   } finally {
     thumbBusy = false;
+  }
+}
+
+// 封面内存缓存：再渲染书架（收藏、移除、切换文件夹）时直接复用，避免重复 IPC + 解码。
+const thumbMemCache = new Map();
+function rememberThumb(key, dataUrl) {
+  if (!dataUrl) return;
+  thumbMemCache.set(key, dataUrl);
+  if (thumbMemCache.size > 240) {
+    const oldest = thumbMemCache.keys().next().value;
+    thumbMemCache.delete(oldest);
   }
 }
 
@@ -4698,17 +5134,23 @@ async function renderThumb(cover) {
   const isFolder = cover.dataset.folder === '1';
   const key = fnv1a((isFolder ? 'dir:' : '') + path);
   try {
-    let dataUrl = await invoke('load_thumb', { key });
+    let dataUrl = thumbMemCache.get(key) || null;
     if (!dataUrl) {
-      dataUrl = isFolder ? await buildFolderThumb(path) : await buildThumb(path);
-      if (dataUrl) {
-        try { await invoke('save_thumb', { key, pngDataUrl: dataUrl }); } catch { /* 缓存失败不阻塞显示 */ }
+      dataUrl = await invoke('load_thumb', { key });
+      if (!dataUrl) {
+        dataUrl = isFolder ? await buildFolderThumb(path) : await buildThumb(path);
+        if (dataUrl) {
+          try { await invoke('save_thumb', { key, pngDataUrl: dataUrl }); } catch { /* 缓存失败不阻塞显示 */ }
+        }
       }
+      rememberThumb(key, dataUrl);
     }
     if (dataUrl) {
+      if (!cover.isConnected) return;
       const img = document.createElement('img');
       img.className = 'cover-img';
       img.alt = '';
+      img.decoding = 'async';
       img.src = dataUrl;
       cover.appendChild(img);
     } else if (!isFolder) {
@@ -4799,14 +5241,32 @@ function bindEvents() {
       renderShelf();
     }
   });
-  document.querySelector('.shelf-body').addEventListener('scroll', updateShelfTitle);
+  $('shelf-title').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      $('shelf-title').click();
+    }
+  });
+  document.querySelector('.shelf-body').addEventListener('scroll', scheduleUpdateShelfTitle);
   $('btn-add-books').addEventListener('click', addBooks);
   $('btn-add-folder').addEventListener('click', addFolder);
   $('btn-open-pdf').addEventListener('click', openPdf);
   $('btn-open').addEventListener('click', openPdf);
   bindPageStepper('btn-prev', -1);
   bindPageStepper('btn-next', 1);
-  $('page-input').addEventListener('change', (e) => goTo(Number(e.target.value)));
+  const pageInput = $('page-input');
+  const commitPageInput = () => {
+    if (!state.pdfDoc) return;
+    const n = state.pdfDoc.numPages;
+    const v = parseInt(pageInput.value, 10);
+    const target = Number.isFinite(v) ? Math.min(Math.max(1, v), n) : (state.pageNum || 1);
+    pageInput.value = String(target);
+    goTo(target);
+  };
+  pageInput.addEventListener('change', commitPageInput);
+  pageInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); pageInput.blur(); }
+  });
 
   // 点菜单栏「放大/缩小」按钮时以视口中心为缩放锚点（zoom 的 clientX/Y 传 null 即取中心），
   // 而 Ctrl+滚轮仍跟随鼠标位置缩放——按钮缩放不依赖鼠标当前指向，两类操作手感区分开。
@@ -4825,11 +5285,29 @@ function bindEvents() {
   $('btn-copy').addEventListener('click', copyTranslation);
   $('btn-settings').addEventListener('click', openSettings);
   $('btn-shelf-settings').addEventListener('click', openSettings);
-  $('btn-status-close').addEventListener('click', () => $('status').classList.add('hidden'));
+  $('btn-status-close').addEventListener('click', hideStatus);
+  // 提示气泡悬停时暂停自动消失，移开后稍作停留再收起，方便阅读长路径/报错信息。
+  const toastEl = $('status');
+  if (toastEl) {
+    toastEl.addEventListener('mouseenter', () => {
+      statusState.hover = true;
+      clearTimeout(statusState.timer);
+      statusState.timer = null;
+    });
+    toastEl.addEventListener('mouseleave', () => {
+      statusState.hover = false;
+      if (statusState.text && statusState.defaultTimeout > 0) {
+        clearTimeout(statusState.timer);
+        statusState.timer = setTimeout(hideStatus, 1800);
+      }
+    });
+  }
   $('btn-reading').addEventListener('click', toggleReadingMode);
   $('btn-highlight').addEventListener('click', toggleHighlight);
-  $('btn-highlight').classList.toggle('active', state.highlightOn);
-  $('btn-highlight').title = state.highlightOn ? '关闭高亮' : '打开高亮';
+  const hlBtn = $('btn-highlight');
+  hlBtn.classList.toggle('active', state.highlightOn);
+  hlBtn.title = state.highlightOn ? '关闭高亮' : '打开高亮';
+  hlBtn.setAttribute('aria-label', hlBtn.title);
   $('btn-toc').addEventListener('click', toggleToc);
   $('toc-generate').addEventListener('click', generateToc);
   $('btn-toc-collapse').addEventListener('click', closeToc);
@@ -4908,6 +5386,10 @@ function bindEvents() {
   });
   $('cfg-engine').addEventListener('change', updateEngineVisibility);
   $('cfg-glm-key').addEventListener('input', updateEngineVisibility);
+  $('cfg-perf-mode').addEventListener('change', (e) => {
+    applyPerfMode(e.target.checked, true);
+    setStatus(e.target.checked ? '已开启流畅模式' : '已关闭流畅模式');
+  });
   $('extract-pages-form').addEventListener('submit', (e) => { e.preventDefault(); exportPagesToPdf(); });
   $('btn-cancel-extract').addEventListener('click', closeExtractPages);
   $('activate-form').addEventListener('submit', (e) => { e.preventDefault(); submitActivate(); });
@@ -5124,8 +5606,9 @@ function bindEvents() {
 // Material 风格：按钮点击水波纹（点击点向外扩散的圆形涟漪）。
 // 用事件委托统一处理，动态生成的按钮（如目录项）也能获得涟漪。
 function initMaterialRipple() {
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   document.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || perfMode || reducedMotion) return;
     const btn = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!btn || btn.disabled) return;
     const rect = btn.getBoundingClientRect();
@@ -5142,93 +5625,69 @@ function initMaterialRipple() {
 }
 
 // ===== 工具栏溢出收纳：窄屏时把不常用按钮依次收进「更多」下拉，避免菜单栏换行 =====
-// 目录（btn-toc）固定显示、永不收纳。收纳分三阶段：
-//   1) 空间不足时，导出 Word / 导出译文 先收起文字、只留图标；
-//   2) 仍放不下时，按下方顺序逐个收进下拉：低频的「提取页面为 PDF / 导出文本」最先，
-//      高频的「提取文字」最后收（缩放有 Ctrl+滚轮兜底，翻译再次之）；
-//   3) 仍放不下时，两个导出按钮成对收进「更多」下拉。
+// 流程：
+//   1) 空间不足时先进入 compact：文字按钮（打开 PDF / 导出 Word / 导出译文）收起文字只留图标；
+//   2) 仍放不下时按 collapseOrder 逐个收纳低频按钮（每收一个就隐藏空分组/分隔线再测量）；
+//   3) 仍放不下时把两个导出按钮成对收进下拉；
+//   4) 最后做一次「复原尝试」：把已收纳的按钮按优先级逐个尝试放回，放得下就保留，
+//      放不下再收回去——尽量保留更多可见功能，避免过早折叠。
 function initToolbarOverflow() {
   const toolbar = document.querySelector('.toolbar');
   const menu = $('overflow-menu');
   const moreWrap = $('more-wrap');
   const btnMore = $('btn-more');
   const collapseOrder = [
-    'btn-extract-pages', 'btn-export',        // 低频：提取页面为 PDF、导出文本 → 最先收
-    'btn-zoom-out', 'btn-zoom-in', 'btn-fit', // 缩放（Ctrl+滚轮可兜底）
-    'btn-translate',                          // 翻译选中文字
-    'btn-extract',                            // 提取文字：高频 → 最后收
+    'btn-extract-pages', // 低频：提取页面为 PDF → 最先收
+    'btn-export',        // 低频：导出文本
+    'btn-translate',     // 翻译选中文字
+    'btn-extract',       // 提取文字
+    'btn-fit',           // 缩放（Ctrl+滚轮可兜底）
+    'btn-zoom-out',
+    'btn-zoom-in',
   ];
   const exportIds = ['btn-export-word', 'btn-export-word-tr'];
-  const items = [...collapseOrder, ...exportIds].map((id) => $(id)).filter(Boolean);
   const collapseBtns = collapseOrder.map((id) => $(id)).filter(Boolean);
   const exportBtns = exportIds.map((id) => $(id)).filter(Boolean);
-  const home = new Map(); // 按钮 → 原 .tool-group
+  const items = [...collapseBtns, ...exportBtns];
+  const home = new Map();      // 按钮 → 原 .tool-group
+  const origIndex = new WeakMap(); // 原分组内所有子元素的初始位置（含非候选元素如缩放百分比）
 
-  // 每个候选按钮补一个文字标签：工具栏里隐藏（仍只显示图标），收进下拉时才显示。
+  // 记录原分组/顺序，并给每个候选按钮补一个文字标签（工具栏中隐藏，收进下拉才显示）。
   for (const btn of items) {
-    home.set(btn, btn.parentElement);
+    const parent = btn.parentElement;
+    home.set(btn, parent);
+    if (!origIndex.has(parent)) {
+      [...parent.children].forEach((ch, i) => { if (!origIndex.has(ch)) origIndex.set(ch, i); });
+    }
     const label = document.createElement('span');
     label.className = 'overflow-label';
     label.textContent = btn.getAttribute('title') || btn.textContent.trim();
     btn.appendChild(label);
   }
 
-  // 工具栏内容是否超出：取最右子元素右缘，与内容区右界比较。
-  // #status 仅在浮层定位（竖排 toc-left）时排除——浮层的 rect 会伸进右侧预留区，
-  // 纳入会误判溢出；横排下它是流内元素，纳入测量才能在放不下时收按钮给它腾位置。
-  // 测量时徽章临时按自然宽度（禁止收缩）：否则它先被挤瘪、看起来"没溢出"，折叠永不触发。
-  function overflowing() {
-    const st = $('status');
-    const floating = st && getComputedStyle(st).position === 'absolute';
-    const stSqueezable = st && !floating && !st.classList.contains('hidden');
-    if (stSqueezable) st.style.flex = '0 0 auto';
-    let over = false;
-    try {
-      const rects = [...toolbar.children]
-        .filter((c) => !(floating && c.id === 'status'))
-        .map((c) => c.getBoundingClientRect());
-      if (rects.length) {
-        const right = Math.max(...rects.map((r) => r.right));
-        const tb = toolbar.getBoundingClientRect();
-        const padR = parseFloat(getComputedStyle(toolbar).paddingRight) || 0;
-        over = right > tb.right - padR + 1;
-      }
-    } finally {
-      if (stSqueezable) st.style.flex = '';
+  function restoreButton(btn) {
+    const parent = home.get(btn);
+    if (!parent) return;
+    const want = origIndex.get(btn);
+    if (want == null) return;
+    if (btn.parentElement === parent) return; // 已在原分组
+    let anchor = null;
+    for (const child of parent.children) {
+      if (child === btn) continue;
+      const pos = origIndex.get(child);
+      if (pos != null && pos > want) { anchor = child; break; }
     }
-    return over;
+    if (anchor) parent.insertBefore(btn, anchor);
+    else parent.appendChild(btn);
   }
 
-  function relayout() {
-    // 先清掉上一轮的隐藏标记，保证测量时所有按钮都在布局里。
-    toolbar.querySelectorAll('.tool-group, .divider').forEach((el) => el.classList.remove('hidden'));
-    moreWrap.classList.remove('hidden');
-    toolbar.classList.remove('compact');
-    // 还原所有已收纳按钮（逆序 prepend 保持原顺序）。
-    const moved = [...menu.querySelectorAll('button')];
-    for (let i = moved.length - 1; i >= 0; i--) {
-      const btn = moved[i];
-      const parent = home.get(btn);
-      if (parent) parent.prepend(btn);
-    }
-    // 阶段 1：空间不足，导出按钮先收起文字、只留图标。
-    if (overflowing()) toolbar.classList.add('compact');
-    // 阶段 2：仍放不下，逐个收纳非导出按钮。
-    for (let guard = 0; guard < collapseBtns.length && overflowing(); guard++) {
-      const next = collapseBtns.find((b) => b.parentElement !== menu);
-      if (!next) break;
-      menu.appendChild(next);
-    }
-    // 阶段 3：仍放不下，两个导出按钮成对收进下拉。
-    if (overflowing()) {
-      for (const b of exportBtns) {
-        if (b.parentElement !== menu) menu.appendChild(b);
-      }
-    }
-    // 无收纳项时隐藏「更多」；空分组及其相邻分隔线隐藏。
-    moreWrap.classList.toggle('hidden', menu.children.length === 0);
+  function moveToMenu(btn) {
+    if (btn.parentElement !== menu) menu.appendChild(btn);
+  }
+
+  // 隐藏空分组与相邻分隔线；无收纳项时隐藏「更多」按钮。
+  function updateChrome() {
     toolbar.querySelectorAll('.tool-group').forEach((g) => {
-      // 组内没有按钮时隐藏（含缩放组的「百分比」标签被遗留的情况）。
       g.classList.toggle('hidden', !g.querySelector('button'));
     });
     toolbar.querySelectorAll('.divider').forEach((d) => {
@@ -5236,6 +5695,82 @@ function initToolbarOverflow() {
       const p = d.previousElementSibling;
       d.classList.toggle('hidden',
         (n && n.classList.contains('hidden')) || (p && p.classList.contains('hidden')));
+    });
+    moreWrap.classList.toggle('hidden', menu.children.length === 0);
+  }
+
+  // 工具栏内容是否超出：取最右可见子元素右缘，与内容区右界比较。
+  function overflowing() {
+    let right = 0;
+    for (const c of toolbar.children) {
+      if (c.classList.contains('hidden')) continue;
+      const r = c.getBoundingClientRect();
+      if (r.width > 0 && r.right > right) right = r.right;
+    }
+    const tb = toolbar.getBoundingClientRect();
+    const padR = parseFloat(getComputedStyle(toolbar).paddingRight) || 0;
+    return right > tb.right - padR + 1;
+  }
+
+  function resetAll() {
+    toolbar.querySelectorAll('.tool-group, .divider').forEach((el) => el.classList.remove('hidden'));
+    toolbar.classList.remove('compact');
+    moreWrap.classList.remove('hidden');
+    for (const btn of items) if (btn.parentElement === menu) restoreButton(btn);
+    updateChrome();
+  }
+
+  let lastWidth = -1;
+  function relayout(force) {
+    const width = toolbar.clientWidth;
+    // 宽度未变化时不重复重排（返回空 toolbar 宽度除外，避免隐藏态误判）。
+    if (!force && width === lastWidth) return;
+    lastWidth = width;
+    if (width <= 0) return;
+
+    resetAll();
+    // 阶段 1：空间不足 → 文字按钮先收起文字，只留图标（同时收紧工具栏间距）。
+    if (overflowing()) toolbar.classList.add('compact');
+    updateChrome();
+
+    // 阶段 2：仍放不下 → 按频率从低到高逐个收进「更多」。
+    const moved = [];
+    while (overflowing() && moved.length < collapseBtns.length) {
+      const next = collapseBtns.find((b) => b.parentElement !== menu);
+      if (!next) break;
+      moveToMenu(next);
+      moved.push(next);
+      updateChrome();
+    }
+
+    // 阶段 3：仍放不下 → 两个导出按钮成对收进下拉。
+    if (overflowing() && exportBtns.some((b) => b.parentElement !== menu)) {
+      for (const b of exportBtns) moveToMenu(b);
+      updateChrome();
+    }
+
+    // 阶段 4：复原尝试——按优先级（导出按钮 → 最后收起的按钮 → …）逐个尝试放回，
+    // 放得下就保留，放不下再收回，保证折叠数量最小、不出现「还有大片空白却把功能藏了」。
+    const restoreCandidates = [...exportBtns.slice().reverse(), ...moved.slice().reverse()];
+    for (const btn of restoreCandidates) {
+      if (btn.parentElement !== menu) continue;
+      restoreButton(btn);
+      updateChrome();
+      if (overflowing()) {
+        moveToMenu(btn);
+        updateChrome();
+      }
+    }
+    updateChrome();
+  }
+
+  let relayoutQueued = false;
+  function scheduleRelayout(force) {
+    if (relayoutQueued) return;
+    relayoutQueued = true;
+    requestAnimationFrame(() => {
+      relayoutQueued = false;
+      relayout(force);
     });
   }
 
@@ -5256,10 +5791,12 @@ function initToolbarOverflow() {
     }
   });
 
-  new ResizeObserver(() => relayout()).observe(toolbar);
-  window.addEventListener('resize', relayout);
-  toolbarRelayout = relayout;
-  relayout();
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => scheduleRelayout()).observe(toolbar);
+  }
+  window.addEventListener('resize', () => scheduleRelayout());
+  requestToolbarRelayout = () => scheduleRelayout(true);
+  scheduleRelayout(true);
 }
 
 bindEvents();

@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PDFReader</title>
+    <script>
+      // 首屏前应用流畅模式，避免低配机先以高画质渲染再切换造成闪烁/卡顿。
+      (function () {
+        try {
+          var saved = localStorage.getItem('perf-mode');
+          var cores = navigator.hardwareConcurrency || 8;
+          var mem = navigator.deviceMemory || 8;
+          var low = cores <= 4 || mem <= 4;
+          if (saved === '1' || (saved === null && low)) document.documentElement.classList.add('perf');
+        } catch (e) {}
+      })();
+    </script>
     <link rel="stylesheet" href="katex/katex.min.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
@@ -39,41 +51,39 @@
       <symbol id="icon-users" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     </svg>
 
-    <header class="toolbar">
-      <button id="btn-shelf" class="icon-btn" title="书架"><svg class="icon"><use href="#icon-home"/></svg></button>
+    <header class="toolbar" role="toolbar" aria-label="主工具栏">
+      <button id="btn-shelf" class="icon-btn" title="书架" aria-label="书架"><svg class="icon"><use href="#icon-home"/></svg></button>
       <button id="btn-open" class="btn btn-open">
-        <svg class="icon"><use href="#icon-open"/></svg><span>打开 PDF</span>
+        <svg class="icon"><use href="#icon-open"/></svg><span class="btn-text">打开 PDF</span>
       </button>
 
       <span class="divider"></span>
 
       <div class="tool-group">
-        <button id="btn-toc" class="icon-btn" title="目录" disabled><svg class="icon"><use href="#icon-toc"/></svg></button>
-        <button id="btn-prev" class="icon-btn" title="上一页" disabled><svg class="icon"><use href="#icon-prev"/></svg></button>
-        <input id="page-input" type="number" min="1" value="1" disabled />
+        <button id="btn-toc" class="icon-btn" title="目录" aria-label="目录" disabled><svg class="icon"><use href="#icon-toc"/></svg></button>
+        <button id="btn-prev" class="icon-btn" title="上一页" aria-label="上一页" disabled><svg class="icon"><use href="#icon-prev"/></svg></button>
+        <input id="page-input" type="number" min="1" value="1" aria-label="页码" disabled />
         <span id="page-total" class="page-total">/ -</span>
-        <button id="btn-next" class="icon-btn" title="下一页" disabled><svg class="icon"><use href="#icon-next"/></svg></button>
+        <button id="btn-next" class="icon-btn" title="下一页" aria-label="下一页" disabled><svg class="icon"><use href="#icon-next"/></svg></button>
       </div>
 
       <span class="divider"></span>
 
       <div class="tool-group">
-        <button id="btn-zoom-out" class="icon-btn" title="缩小" disabled><svg class="icon"><use href="#icon-zoom-out"/></svg></button>
+        <button id="btn-zoom-out" class="icon-btn" title="缩小" aria-label="缩小" disabled><svg class="icon"><use href="#icon-zoom-out"/></svg></button>
         <span id="zoom-info">100%</span>
-        <button id="btn-zoom-in" class="icon-btn" title="放大" disabled><svg class="icon"><use href="#icon-zoom-in"/></svg></button>
-        <button id="btn-fit" class="icon-btn" title="适应宽度" disabled><svg class="icon"><use href="#icon-fit"/></svg></button>
+        <button id="btn-zoom-in" class="icon-btn" title="放大" aria-label="放大" disabled><svg class="icon"><use href="#icon-zoom-in"/></svg></button>
+        <button id="btn-fit" class="icon-btn" title="适应宽度" aria-label="适应宽度" disabled><svg class="icon"><use href="#icon-fit"/></svg></button>
       </div>
 
       <span class="divider"></span>
 
       <div class="tool-group">
-        <button id="btn-extract" class="icon-btn" title="提取文字" disabled><svg class="icon"><use href="#icon-extract-text"/></svg></button>
-        <button id="btn-translate" class="icon-btn" title="翻译选中文字" disabled><svg class="icon"><use href="#icon-translate"/></svg></button>
-        <button id="btn-extract-pages" class="icon-btn" title="提取页面为 PDF" disabled><svg class="icon"><use href="#icon-extract-pages"/></svg></button>
-        <button id="btn-export" class="icon-btn" title="导出文本" disabled><svg class="icon"><use href="#icon-export-text"/></svg></button>
+        <button id="btn-extract" class="icon-btn" title="提取文字" aria-label="提取文字" disabled><svg class="icon"><use href="#icon-extract-text"/></svg></button>
+        <button id="btn-translate" class="icon-btn" title="翻译选中文字" aria-label="翻译选中文字" disabled><svg class="icon"><use href="#icon-translate"/></svg></button>
+        <button id="btn-extract-pages" class="icon-btn" title="提取页面为 PDF" aria-label="提取页面为 PDF" disabled><svg class="icon"><use href="#icon-extract-pages"/></svg></button>
+        <button id="btn-export" class="icon-btn" title="导出文本" aria-label="导出文本" disabled><svg class="icon"><use href="#icon-export-text"/></svg></button>
       </div>
-
-      <span class="spacer"></span>
 
       <div class="tool-group main-actions">
         <button id="btn-export-word" class="btn btn-primary" disabled>
@@ -84,26 +94,22 @@
         </button>
       </div>
 
-      <span class="divider"></span>
+      <!-- 弹性留白放在主要操作之后：避免窄窗口折叠左侧功能时在「导出 Word」左侧留下大片空白 -->
+      <span class="spacer"></span>
 
-      <button id="btn-reading" class="icon-btn" title="阅读模式"><svg class="icon"><use href="#icon-reading"/></svg></button>
-      <button id="btn-highlight" class="icon-btn" title="关闭高亮"><svg class="icon"><use href="#icon-highlight"/></svg></button>
+      <button id="btn-reading" class="icon-btn" title="阅读模式" aria-label="阅读模式"><svg class="icon"><use href="#icon-reading"/></svg></button>
+      <button id="btn-highlight" class="icon-btn" title="关闭高亮" aria-label="关闭高亮"><svg class="icon"><use href="#icon-highlight"/></svg></button>
       <div class="more" id="more-wrap">
-        <button id="btn-more" class="icon-btn" title="更多功能"><svg class="icon"><use href="#icon-more"/></svg></button>
+        <button id="btn-more" class="icon-btn" title="更多功能" aria-label="更多功能"><svg class="icon"><use href="#icon-more"/></svg></button>
         <div id="overflow-menu" class="overflow-menu" role="menu"></div>
       </div>
-      <button id="btn-settings" class="icon-btn" title="设置"><svg class="icon"><use href="#icon-settings"/></svg></button>
-      <span id="status" class="status hidden">
-        <span id="status-text" class="status-text"></span>
-        <button id="btn-status-close" type="button" class="status-close" title="关闭提示" aria-label="关闭提示"><svg class="icon"><use href="#icon-close"/></svg></button>
-      </span>
+      <button id="btn-settings" class="icon-btn" title="设置" aria-label="设置"><svg class="icon"><use href="#icon-settings"/></svg></button>
     </header>
 
     <div id="bookshelf">
       <header class="shelf-header">
         <span id="shelf-title" class="shelf-title" role="button" tabindex="0" title="回到书架"><svg class="icon"><use id="shelf-title-icon" href="#icon-home"/></svg><span id="shelf-title-text">书架</span></span>
         <span id="shelf-breadcrumb" class="shelf-breadcrumb"></span>
-        <span id="shelf-status" class="shelf-status"></span>
         <span class="spacer"></span>
         <button id="btn-add-books" class="btn"><svg class="icon"><use href="#icon-open"/></svg>添加书籍</button>
         <button id="btn-add-folder" class="btn"><svg class="icon"><use href="#icon-folder"/></svg>添加文件夹</button>
@@ -168,6 +174,13 @@
         </section>
       </aside>
     </main>
+
+    <!-- 全局提示气泡：浮动层 + popover 进入顶层（modal 对话框打开时也可见），不参与工具栏布局。 -->
+    <div id="status" class="toast hidden" popover="manual" role="status" aria-live="polite">
+      <span class="toast-icon" aria-hidden="true"><svg class="icon"><use id="status-icon" href="#icon-check"/></svg></span>
+      <span id="status-text" class="status-text"></span>
+      <button id="btn-status-close" type="button" class="status-close" title="关闭提示" aria-label="关闭提示"><svg class="icon"><use href="#icon-close"/></svg></button>
+    </div>
 
     <dialog id="settings">
       <form id="settings-form">
@@ -269,6 +282,11 @@
             <option value="double">双栏</option>
           </select>
         </label>
+        <div class="settings-group">
+          <span class="settings-group-title">性能</span>
+          <label class="check"><input id="cfg-perf-mode" type="checkbox" /> 流畅模式</label>
+          <p class="hint">降低页面渲染精度、减少同时缓存的页面并关闭动画特效，适合低配电脑。默认会根据硬件自动判断，可手动开关。</p>
+        </div>
             </section>
             <section class="settings-panel" data-panel="about">
               <div class="about-box">
