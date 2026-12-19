@@ -95,10 +95,8 @@ fn open_pdf_impl(app: &tauri::AppHandle, path: &str, name: &str) -> OpenedPdf {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         let maybe_normalized_path = tauri::async_runtime::spawn_blocking(move || {
             let bytes = std::fs::read(&emit_path).ok()?;
-            let normalized = reader::normalize_scanned_pdf(&bytes).ok()?;
-            if normalized == bytes {
-                return None;
-            }
+            // None = 无需改写（无 1-bit 反转位图），避免复制整份大文件。
+            let normalized = reader::normalize_scanned_pdf(&bytes).ok()??;
             let tmp = std::env::temp_dir().join(format!(
                 "pdfreader-norm-{}-{}.pdf",
                 std::process::id(),

@@ -26,8 +26,7 @@ const state = {
   tocPage: 0,             // 双栏目录当前页（0-based）
   tocPages: 1,            // 双栏目录总页数
   vp1Cache: [],           // 各页 scale=1 视口缓存（页面尺寸恒定，避免重建时异步取页导致闪白）
-  vp1Fetched: new Set(),  // 已实际上报过真实 viewport 的页索引（其余先用首页尺寸占位，后台校正）
-  _layoutEpoch: 0,        // 页面布局代次：异步视口校正发现代次变化即放弃
+  vp1Fetched: new Set(),  // 已实际上报过真实 viewport 的页索引（其余先用首页尺寸占位，渲染到该页时再校正）
   zooming: false,         // 缩放手势进行中（期间跳过懒渲染、不清理页面，避免闪白）
   zoomAnchor: null,       // 缩放锚点：鼠标下的页 + 页内分数(0..1)，缩放时保持该 PDF 点不动
   zoomAnchorClient: null, // 锚点在视口中的位置（跟随鼠标缩放）
@@ -377,7 +376,6 @@ function switchSettingsTab(name) {
         }
         state.vp1Cache = [];
         state.vp1Fetched.clear();
-        state._layoutEpoch++;
         await rebuildPages();
         if (page > 1) goTo(page); else updatePageIndicator(1);
         setStatus('扫描件优化已应用');
@@ -581,10 +579,10 @@ function countRuns(profile, start, end, minInk) {
 
 // 单页投影检测：渲染 → 二值化 → 行/列墨迹投影 → 比较两轴连段数。
 async function detectVerticalByProjection(page) {
-  // 投影法低分辨率即可（最长边 ~1400px），比整页高质量 OCR 快得多；流畅模式降到 1000px。
+  // 投影法低分辨率即可，比整页高质量 OCR 快得多；后台检测用更低分辨率减少卡顿。
   const vp1 = page.getViewport({ scale: 1 });
   const maxEdge = Math.max(vp1.width, vp1.height);
-  const scale = Math.max(1, (perfMode ? 1000 : 1400) / maxEdge);
+  const scale = Math.max(1, (perfMode ? 600 : 900) / maxEdge);
   const canvas = await pageToCanvas(page, scale);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -647,7 +645,7 @@ async function detectVerticalScanned(doc, isCancelled) {
   const n = doc.numPages;
   // 在正文区间均匀采样（短文档逐页少量采样；长文档避开前置页并覆盖中前部正文）。
   const pages = [];
-  const want = perfMode ? 4 : 8;
+  const want = perfMode ? 3 : 5;
   if (n <= want) {
     for (let p = 1; p <= n; p++) pages.push(p);
   } else {
@@ -771,8 +769,8 @@ function scheduleBackgroundOrientation(path, doc) {
     await applyOrientationResult(detected, { notify: false });
     setStatus(detected ? '已识别为竖排，切换为竖排阅读模式' : '已识别为横排，切换为横排阅读模式');
   };
-  if (window.requestIdleCallback) window.requestIdleCallback(() => { run(); }, { timeout: 1500 });
-  else setTimeout(run, 400);
+  if (window.requestIdleCallback) window.requestIdleCallback(() => { run(); }, { timeout: 2200 });
+  else setTimeout(run, 900);
 }
 
 // ── 上次阅读页记忆 + 切换文档时清空旧画面 ──
@@ -809,7 +807,6 @@ function clearDocumentView() {
   }
   state.vp1Cache = [];
   state.vp1Fetched.clear();
-  state._layoutEpoch++;
   state._indicatorPage = -1;
   state._indicatorTotal = -1;
   state._firstDiagDone = false;
@@ -991,7 +988,8 @@ function renderScale(cssW, cssH) {
   const maxEdge = perfMode ? MAX_RENDER_EDGE_PERF : MAX_RENDER_EDGE;
   const edge = Math.max(cssW, cssH) * d;
   if (edge <= maxEdge) return d;
-  return Math.max(1, maxEdge / Math.max(cssW, cssH));
+  // 极大页面（长图/超长页）允许降到 1 以下，确保画布长边真正不超过上限，避免超大画布卡死。
+  return Math.max(0.25, maxEdge / Math.max(cssW, cssH));
 }
 
 // 滚动中降清渲染：滚动时用低 DPR 快速出图（扫描页降分辨率几乎无感），
@@ -1082,11 +1080,10 @@ async function rebuildPages(preRendered) {
   if (pageObserver) pageObserver.disconnect();
 
   const n = state.pdfDoc.numPages;
-  const epoch = ++state._layoutEpoch;
   const scale = currentScale();
   logDiag(`[rebuild] scale=${scale} fitScale=${state.fitScale} state.scale=${state.scale} n=${n}`);
   // 通常情况下 loadPdfData 已用首页尺寸初始化好占位缓存；兜底也只在必要时取首页视口，
-  // 不逐页等待（大文档上千页时逐页取会显著拖慢打开）。真实尺寸由后台补齐。
+  // 不逐页等待（大文档上千页时逐页取会显著拖慢打开）。异形页在渲染进入视野时校正尺寸。
   if (!state.vp1Cache || state.vp1Cache.length !== n) {
     let vp1 = null;
     try { vp1 = (await state.pdfDoc.getPage(1)).getViewport({ scale: 1 }); } catch { /* ignore */ }
@@ -1146,75 +1143,6 @@ async function rebuildPages(preRendered) {
   syncRtlMinHeight();
   refreshColCurrent();
   refreshLineCurrent();
-  scheduleViewportHydration(epoch);
-}
-
-function isPageVisible(i) {
-  const wrap = state.pageEls && state.pageEls[i];
-  if (!wrap) return false;
-  const r = wrap.getBoundingClientRect();
-  const v = $('viewer').getBoundingClientRect();
-  return state.rtl
-    ? (r.right >= v.left && r.left <= v.right)
-    : (r.bottom >= v.top && r.top <= v.bottom);
-}
-
-// 异形页（尺寸与首页不同）后台校正后：更新画布 CSS 尺寸，必要时清掉旧位图按新尺寸重绘。
-function patchPageViewport(i, vp1) {
-  const wrap = state.pageEls && state.pageEls[i];
-  if (!wrap) return;
-  const scale = currentScale();
-  const canvas = wrap.querySelector('canvas');
-  if (!canvas) return;
-  const wasVisible = isPageVisible(i);
-  const hadBitmap = wrap.dataset.rendered === '1' || wrap.dataset.rendering === '1';
-  canvas.style.width = Math.floor(vp1.width * scale) + 'px';
-  canvas.style.height = Math.floor(vp1.height * scale) + 'px';
-  if (hadBitmap) {
-    clearPage(i);
-    if (wasVisible) enqueuePageRender(i);
-  }
-}
-
-// 后台逐页补齐真实视口尺寸：绝大多数 PDF 各页同尺寸，此时只更新缓存、不触碰 DOM；
-// 异形页才修正占位尺寸。分块让出主线程，避免打开大文档后持续卡顿。
-async function hydrateViewports(epoch) {
-  const doc = state.pdfDoc;
-  if (!doc || !state.vp1Cache || state.vp1Cache.length !== doc.numPages) return;
-  const n = doc.numPages;
-  const pending = [];
-  for (let i = 0; i < n; i++) if (!state.vp1Fetched.has(i)) pending.push(i);
-  if (!pending.length) return;
-  const limit = perfMode ? 2 : 4;
-  let cursor = 0;
-  let processed = 0;
-  const workers = Array.from({ length: Math.min(limit, pending.length) }, async () => {
-    while (cursor < pending.length) {
-      if (epoch !== state._layoutEpoch || state.pdfDoc !== doc) return;
-      const i = pending[cursor++];
-      if (state.vp1Fetched.has(i)) continue; // 渲染该页时已顺带补齐
-      try {
-        const page = await doc.getPage(i + 1);
-        const vp = page.getViewport({ scale: 1 });
-        if (epoch !== state._layoutEpoch || state.pdfDoc !== doc) return;
-        state.vp1Fetched.add(i);
-        const prev = state.vp1Cache[i];
-        if (prev && Math.abs(prev.width - vp.width) < 0.5 && Math.abs(prev.height - vp.height) < 0.5) continue;
-        state.vp1Cache[i] = vp;
-        state._metricsFor = null;
-        patchPageViewport(i, vp);
-      } catch { /* 单页读取失败忽略 */ }
-      processed++;
-      if ((processed & 31) === 0) await new Promise((r) => setTimeout(r, 0));
-    }
-  });
-  await Promise.all(workers);
-}
-
-function scheduleViewportHydration(epoch) {
-  const run = () => { if (epoch === state._layoutEpoch) hydrateViewports(epoch); };
-  if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 600 });
-  else setTimeout(run, 0);
 }
 
 // 渲染第 i 页（0-based）的 canvas 位图。
@@ -4607,11 +4535,12 @@ function collapseSidebar() {
   $('sidebar').classList.add('collapsed');
   document.body.classList.remove('sidebar-open');
 }
-// 打开新文档时清理悬浮翻译栏的临时状态（固定/展开），回到干净的初始态。
+// 打开新文档时清理侧栏状态（固定/展开）与翻译栏，回到干净的初始收起态。
 function resetSidebarLayout() {
   setSidebarPinned(false);
   document.body.classList.remove('sidebar-open');
-  if (isFloatingSidebar()) $('sidebar').classList.add('collapsed');
+  // 无论横排/竖排、停靠/悬浮，新文档都默认收起翻译栏，避免继承上一个文件的展开状态。
+  $('sidebar').classList.add('collapsed');
 }
 
 // 阅读模式：隐藏翻译面板，画布占满剩余宽度（重新适应宽度会保留当前页）。
@@ -5697,6 +5626,9 @@ function initToolbarOverflow() {
         (n && n.classList.contains('hidden')) || (p && p.classList.contains('hidden')));
     });
     moreWrap.classList.toggle('hidden', menu.children.length === 0);
+    // 紧凑/有折叠时收紧弹性留白，避免左侧功能折叠后在工具栏中间留下一大片空白。
+    toolbar.classList.toggle('condensed',
+      toolbar.classList.contains('compact') || menu.children.length > 0);
   }
 
   // 工具栏内容是否超出：取最右可见子元素右缘，与内容区右界比较。

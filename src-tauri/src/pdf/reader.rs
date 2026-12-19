@@ -14,11 +14,6 @@ pub fn validate_pdf(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 把字节转换为 `data:application/pdf;base64,...`，便于前端交给 PDF.js。
-pub fn to_data_url(bytes: &[u8]) -> String {
-    format!("data:application/pdf;base64,{}", STANDARD.encode(bytes))
-}
-
 /// 反向：把 data URL 解码回字节（供 Rust 侧提取逻辑使用）。
 pub fn from_data_url(data_url: &str) -> Result<Vec<u8>> {
     let payload = data_url
@@ -32,12 +27,19 @@ pub fn from_data_url(data_url: &str) -> Result<Vec<u8>> {
 ///
 /// 部分扫描版 PDF（如 PE_eng.pdf）的页面图像是 1-bit DeviceGray 位图，且用反转解码
 /// `/Decode [1 0]`（位 1 = 墨迹）。PDF.js 对这类图像渲染错误，整页发黑
-/// （见 pdf.js #7869、pdf_oxide #860）。这里在 Rust 侧把这类图像无损展开成
-/// 8-bit 灰度（白底黑字），并改为标准 `/Decode [0 1]`，绕过 PDF.js 的 1-bit 解码缺陷。
+/// （见 pdf.js #7869、pdf_oxide #860）。这里在 Rust 侧把这类 1-bit 位图按位取反，
+/// 并改为标准 `/Decode [0 1]`，绕过 PDF.js 的 1-bit 解码缺陷；全程保持 1-bit 流，
+/// 不展开成 8-bit（避免大扫描件内存/体积放大 8 倍导致卡死）。
 ///
-/// 若 PDF 不含此类图像则原样返回，避免无谓重写。
-pub fn normalize_scanned_pdf(bytes: &[u8]) -> Result<Vec<u8>> {
+/// 若 PDF 不含此类图像则返回 `None`（不改写、也不复制整份大文件）。
+pub fn normalize_scanned_pdf(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     use lopdf::{Document, Object};
+
+    // 快速前置判断：流对象字典不会放进对象流压缩，/Decode 必定以明文出现在原始字节里。
+    // 没有 /Decode 就直接跳过，避免为大体积普通 PDF 做整本 lopdf 解析/重写。
+    if !bytes.windows(7).any(|w| w == b"/Decode") {
+        return Ok(None);
+    }
 
     let mut doc = Document::load_mem(bytes).context("PDF 解析失败")?;
     let ids: Vec<lopdf::ObjectId> = doc.objects.keys().copied().collect();
@@ -86,47 +88,45 @@ pub fn normalize_scanned_pdf(bytes: &[u8]) -> Result<Vec<u8>> {
         }
 
         // 解压 FlateDecode（zlib 格式），得到 1-bit 位图原始字节。
-        let plain = {
+        let mut plain = {
             use std::io::Read;
             let mut dec = flate2::read::ZlibDecoder::new(&stream.content[..]);
             let mut buf = Vec::new();
             dec.read_to_end(&mut buf).context("位图流解压失败")?;
             buf
         };
-        let row_bytes = w / 8;
+        let row_bytes = (w + 7) / 8;
         let needed = row_bytes * h;
         if plain.len() < needed {
             continue;
         }
 
-        // 展开成 8-bit 灰度：位 0（背景）→ 255（白），位 1（墨迹）→ 0（黑）。
-        let mut gray = vec![0u8; w * h];
-        for (i, &byte) in plain[..needed].iter().enumerate() {
-            let base = (i / row_bytes) * w + (i % row_bytes) * 8;
-            for bit in 0..8 {
-                gray[base + bit] = if (byte >> (7 - bit)) & 1 == 1 { 0 } else { 255 };
-            }
+        // 保持 1-bit 压缩流，只把位图按位取反：
+        // 原位图「位 1 = 墨迹、位 0 = 背景」依赖 /Decode [1 0]；取反后变成标准
+        // 「位 0 = 墨迹、位 1 = 背景」，配合 /Decode [0 1] 即可让 PDF.js 正确渲染。
+        // 不再展开成 8-bit 灰度图（展开会让内存/体积放大约 8 倍，大扫描件会卡死）。
+        for b in plain[..needed].iter_mut() {
+            *b = !*b;
         }
 
-        // 重新压成 zlib 格式，写回流并更新字典。
+        // 重新压成 zlib（快速压缩级别：规范化文件只用于临时加载，省 CPU 优先）。
         let compressed = {
             use std::io::Write;
             let mut enc =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(&gray).context("位图流压缩失败")?;
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&plain[..needed]).context("位图流压缩失败")?;
             enc.finish().context("位图流压缩收尾失败")?
         };
         stream.content = compressed;
         stream.dict.set("Length", stream.content.len() as i64);
-        stream.dict.set("BitsPerComponent", 8i64);
         stream.dict.set("Decode", vec![Object::Integer(0), Object::Integer(1)]);
         changed = true;
     }
 
     if !changed {
-        return Ok(bytes.to_vec());
+        return Ok(None);
     }
     let mut out = Vec::new();
     doc.save_to(&mut out).context("PDF 重写失败")?;
-    Ok(out)
+    Ok(Some(out))
 }
