@@ -29,6 +29,13 @@ const OCR_PROMPT: &str = "请识别图片中的所有文字，按原样输出文
 只输出识别到的文字本身；如果图片中没有任何文字，输出一个空字符串。\
 不要翻译，不要添加任何解释、注释或额外内容。";
 
+/// 数字版 PDF 公式区域的转写指令：把裁剪出的公式小图转成 LaTeX 源码。
+/// 只输出 LaTeX 本身（不带 $ 定界符），定界符由前端按行内/块级上下文统一添加。
+const FORMULA_PROMPT: &str = "图中是一个数学公式区域。请把公式忠实转写为 LaTeX 源码：\
+只输出 LaTeX 本身，不要 $ 定界符，不要任何解释、文字说明或 Markdown 代码块。\
+矩阵、方程组、对齐方程组请保留 matrix / cases / aligned 等环境写法。\
+如果图中没有数学公式，只输出一个空字符串。";
+
 /// 云端版面解析的系统指令：把一页学术论文解析成结构化 JSON。
 ///
 /// 关键要求：跳过公式（不输出 LaTeX）、跳过页眉页脚页码、表格按行列还原、
@@ -201,9 +208,50 @@ impl TranslateClient {
         Ok(collapse_soft_newlines(&content))
     }
 
+    /// 大模型公式转写：把数字版 PDF 裁出的公式小图发给视觉多模态模型，
+    /// 返回该公式的 LaTeX 源码（不带定界符）。与 [`ocr`](Self::ocr) 同请求结构，
+    /// 仅换成公式专用指令；不做软换行合并（公式内的换行有语义）。
+    pub async fn ocr_formula(&self, image_data_url: &str, cfg: &Config) -> Result<String> {
+        let t = &cfg.translate;
+        if t.api_key.trim().is_empty() {
+            return Err(anyhow!("尚未配置 API Key，请先打开「设置」填写"));
+        }
+
+        let model = if cfg.ocr.model.trim().is_empty() {
+            t.model.clone()
+        } else {
+            cfg.ocr.model.clone()
+        };
+        let url = format!("{}/chat/completions", t.base_url.trim_end_matches('/'));
+
+        let detail = match cfg.ocr.detail.as_str() {
+            "" | "auto" => None,
+            d => Some(d.to_string()),
+        };
+
+        let body = ChatRequest {
+            model,
+            messages: vec![Message {
+                role: "user".into(),
+                content: MessageContent::Parts(vec![
+                    ContentPart { kind: "text".into(), text: Some(FORMULA_PROMPT.into()), image_url: None },
+                    ContentPart {
+                        kind: "image_url".into(),
+                        text: None,
+                        image_url: Some(ImageUrl { url: image_data_url.into(), detail }),
+                    },
+                ]),
+            }],
+            temperature: 0.0,
+            stream: false,
+        };
+
+        self.chat(&url, &t.api_key, &body).await
+    }
+
     /// GLM-OCR（智谱 BigModel）版面解析：把图片（data URL）发给专用 `layout_parsing` 接口。
     /// 返回 `md_results`（Markdown 文本），保留标题 / 表格 / 公式等版面结构。
-    pub async fn ocr_glm(&self, image_data_url: &str, cfg: &Config) -> Result<String> {
+    pub async fn ocr_glm(&self, image_data_url: &str, cfg: &Config) -> Result<GlmOcrOutput> {
         let key = cfg.ocr.glm_api_key.trim();
         if key.is_empty() {
             return Err(anyhow!("尚未配置 GLM-OCR API Key，请先打开「设置」填写智谱 BigModel 的 API Key"));
@@ -252,7 +300,11 @@ impl TranslateClient {
         // 保留原始 Markdown（含 $...$ / $$...$$ LaTeX 公式）：.docx 导出时需要
         // 原样 LaTeX 交给大模型转 OMML；Unicode 转换放到 .txt 导出时再做。
         if !parsed.md_results.trim().is_empty() {
-            return Ok(collapse_soft_newlines(&parsed.md_results));
+            let columns = extract_vertical_columns(&parsed);
+            return Ok(GlmOcrOutput {
+                text: collapse_soft_newlines(&parsed.md_results),
+                columns,
+            });
         }
         if let Some(code) = parsed.code {
             return Err(anyhow!(
@@ -754,15 +806,70 @@ struct GlmOcrRequest {
 }
 
 /// GLM-OCR `layout_parsing` 的响应：文本在 `md_results`（Markdown），
+/// 版面结构在 `layout_details`（每个块的文本 + 包围盒 + 标签），
 /// 失败时（部分实现以 200 + code 返回）落到 `code` / `message`。
 #[derive(Deserialize)]
 struct GlmOcrResponse {
     #[serde(default)]
     md_results: String,
     #[serde(default)]
+    layout_details: Option<Vec<Vec<GlmLayoutBlock>>>,
+    #[serde(default)]
     code: Option<i64>,
     #[serde(default)]
     message: String,
+}
+
+/// `layout_details` 里单个版面块。
+#[derive(Deserialize)]
+struct GlmLayoutBlock {
+    #[serde(default)]
+    bbox_2d: Option<Vec<f32>>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    native_label: String,
+}
+
+/// GLM-OCR 识别出的一列竖排文字：`bbox` 为 [x0, y0, x1, y1]，像素坐标（相对发送给 GLM 的图片）。
+pub struct GlmColumn {
+    pub text: String,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// GLM-OCR 的完整结果：Markdown 文本 + 竖排列（供前端「识别文字栏」悬停高亮）。
+pub struct GlmOcrOutput {
+    pub text: String,
+    pub columns: Vec<GlmColumn>,
+}
+
+/// 从 `layout_details` 里挑出竖排文字块（`vertical_text`），返回每列的文字与包围盒。
+/// 仅竖排页会产生 `vertical_text` 块；横排页返回空，前端照旧走 Markdown 展示。
+fn extract_vertical_columns(parsed: &GlmOcrResponse) -> Vec<GlmColumn> {
+    let Some(pages) = parsed.layout_details.as_ref() else {
+        return Vec::new();
+    };
+    pages
+        .iter()
+        .flat_map(|blocks| blocks.iter())
+        .filter(|b| b.native_label == "vertical_text")
+        .filter_map(|b| {
+            let bbox = b.bbox_2d.as_ref()?;
+            if bbox.len() < 4 {
+                return None;
+            }
+            Some(GlmColumn {
+                text: b.content.clone(),
+                x0: bbox[0],
+                y0: bbox[1],
+                x1: bbox[2],
+                y1: bbox[3],
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

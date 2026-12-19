@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>PDFReader 首页</title>
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+
+  <!-- 1. Announcement -->
+  <div class="announce">
+    <a href="#features">
+      <span class="dot" aria-hidden="true"></span>
+      新版本：竖排古籍逐列阅读 · 点击跳转高亮
+      <span class="arrow" aria-hidden="true">→</span>
+    </a>
+  </div>
+
+  <!-- 2. Header -->
+  <header class="site-header">
+    <div class="bar">
+      <a class="brand" href="#">
+        <img class="mark" src="/favicon.png" alt="PDFReader" />
+        PDFReader
+      </a>
+      <nav class="nav" aria-label="主导航">
+        <a href="#features">功能</a>
+        <a href="/app/">下载</a>
+        <a href="#faq">常见问题</a>
+        <a href="#about">关于</a>
+      </nav>
+      <div class="header-actions">
+        <a class="link" href="/activate/">获取激活码</a>
+        <a class="btn btn-primary btn-sm" href="/app/">免费下载</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- 3. Hero -->
+  <section class="hero">
+    <div class="wrap">
+      <h1>为古籍而生的<br />PDF 阅读器</h1>
+      <p class="lead">竖排连续阅读、OCR 文字提取、全文翻译、原生 Word 导出——本地优先，解压即用。</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="/app/">免费下载</a>
+        <a class="btn btn-ghost" href="#features">查看功能</a>
+      </div>
+      <p class="trust">免安装 · Windows 10 / 11 · 免费试用</p>
+    </div>
+  </section>
+
+  <!-- 4. Features -->
+  <section id="features" class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>核心功能</h2>
+        <p>竖排阅读、文字提取、翻译与 Word 导出</p>
+      </div>
+      <div class="feature-grid">
+        <div class="feature-card">
+          <span class="feature-icon"><svg class="icon" viewBox="0 0 448 512" aria-hidden="true"><path d="M96 0C43 0 0 43 0 96V416c0 53 43 96 96 96H384h32c17.7 0 32-14.3 32-32s-14.3-32-32-32V384c17.7 0 32-14.3 32-32V32c0-17.7-14.3-32-32-32H384 96zm0 384H352v64H96c-17.7 0-32-14.3-32-32s14.3-32 32-32zm32-240c0-8.8 7.2-16 16-16H336c8.8 0 16 7.2 16 16s-7.2 16-16 16H144c-8.8 0-16-7.2-16-16zm16 48H336c8.8 0 16 7.2 16 16s-7.2 16-16 16H144c-8.8 0-16-7.2-16-16s7.2-16 16-16z"/></svg></span>
+          <h3>竖排阅读</h3>
+          <p>竖排古籍逐列连续滚动，点击正文即可跳转并高亮定位。</p>
+        </div>
+        <div class="feature-card">
+          <span class="feature-icon"><svg class="icon" viewBox="0 0 384 512" aria-hidden="true"><path d="M64 0C28.7 0 0 28.7 0 64V448c0 35.3 28.7 64 64 64H320c35.3 0 64-28.7 64-64V160H256c-17.7 0-32-14.3-32-32V0H64zM256 0V128H384L256 0zM112 256H272c8.8 0 16 7.2 16 16s-7.2 16-16 16H112c-8.8 0-16-7.2-16-16s7.2-16 16-16zm0 64H272c8.8 0 16 7.2 16 16s-7.2 16-16 16H112c-8.8 0-16-7.2-16-16s7.2-16 16-16zm0 64H272c8.8 0 16 7.2 16 16s-7.2 16-16 16H112c-8.8 0-16-7.2-16-16s7.2-16 16-16z"/></svg></span>
+          <h3>OCR 提取</h3>
+          <p>扫描版一键提取文字，本地 OCR 离线可用，也可配 GLM-OCR。</p>
+        </div>
+        <div class="feature-card">
+          <span class="feature-icon"><svg class="icon" viewBox="0 0 640 512" aria-hidden="true"><path d="M0 128C0 92.7 28.7 64 64 64H256h48 16H576c35.3 0 64 28.7 64 64V384c0 35.3-28.7 64-64 64H320 304 256 64c-35.3 0-64-28.7-64-64V128zm320 0V384H576V128H320zM178.3 175.9c-3.2-7.2-10.4-11.9-18.3-11.9s-15.1 4.7-18.3 11.9l-64 144c-4.5 10.1 .1 21.9 10.2 26.4s21.9-.1 26.4-10.2l8.9-20.1h73.6l8.9 20.1c4.5 10.1 16.3 14.6 26.4 10.2s14.6-16.3 10.2-26.4l-64-144zM160 233.2L179 276H141l19-42.8zM448 164c11 0 20 9 20 20v4h44 16c11 0 20 9 20 20s-9 20-20 20h-2l-1.6 4.5c-8.9 24.4-22.4 46.6-39.6 65.4c.9 .6 1.8 1.1 2.7 1.6l18.9 11.3c9.5 5.7 12.5 18 6.9 27.4s-18 12.5-27.4 6.9l-18.9-11.3c-4.5-2.7-8.8-5.5-13.1-8.5c-10.6 7.5-21.9 14-34 19.4l-3.6 1.6c-10.1 4.5-21.9-.1-26.4-10.2s.1-21.9 10.2-26.4l3.6-1.6c6.4-2.9 12.6-6.1 18.5-9.8l-12.2-12.2c-7.8-7.8-7.8-20.5 0-28.3s20.5-7.8 28.3 0l14.6 14.6 .5 .5c12.4-13.1 22.5-28.3 29.8-45H448 376c-11 0-20-9-20-20s9-20 20-20h52v-4c0-11 9-20 20-20z"/></svg></span>
+          <h3>全文翻译</h3>
+          <p>选中即译、整页 / 全文翻译，支持 DeepSeek 等大模型。</p>
+        </div>
+        <div class="feature-card">
+          <span class="feature-icon"><svg class="icon" viewBox="0 0 384 512" aria-hidden="true"><path d="M64 0C28.7 0 0 28.7 0 64V448c0 35.3 28.7 64 64 64H320c35.3 0 64-28.7 64-64V160H256c-17.7 0-32-14.3-32-32V0H64zM256 0V128H384L256 0zM111 257.1l26.8 89.2 31.6-90.3c3.4-9.6 12.5-16.1 22.7-16.1s19.3 6.4 22.7 16.1l31.6 90.3L273 257.1c3.8-12.7 17.2-19.9 29.9-16.1s19.9 17.2 16.1 29.9l-48 160c-3 10-12 16.9-22.4 17.1s-19.8-6.2-23.2-16.1L192 336.6l-33.3 95.3c-3.4 9.8-12.8 16.3-23.2 16.1s-19.5-7.1-22.4-17.1l-48-160c-3.8-12.7 3.4-26.1 16.1-29.9s26.1 3.4 29.9 16.1z"/></svg></span>
+          <h3>Word 导出</h3>
+          <p>原生 Word 导出，公式可编辑、保留版面。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. FAQ -->
+  <section id="faq" class="section section-alt">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>常见问题</h2>
+        <p>使用前常见疑问</p>
+      </div>
+      <div class="faq-list">
+        <div class="faq-item">
+          <h3>免费吗？</h3>
+          <p>免费下载试用，附赠一定页数的免费额度；在线功能可自行填写 API Key，也可购买激活码解锁完整功能。</p>
+        </div>
+        <div class="faq-item">
+          <h3>支持哪些系统？</h3>
+          <p>Windows 10 / 11，解压即用、绿色免安装；按系统架构提供联网版与自包含版。</p>
+        </div>
+        <div class="faq-item">
+          <h3>需要联网吗？</h3>
+          <p>阅读与本地 OCR 完全离线；翻译、云端 OCR 与 Word 导出需联网，翻译和 OCR 需在设置里填写 <a href="/activate/guide.html">API Key</a>。</p>
+        </div>
+        <div class="faq-item">
+          <h3>Word 导出有什么区别？</h3>
+          <p>64 位版本内置原生 Word 导出，公式可编辑、保留排版；32 位可用「导出译文」等其它方式。</p>
+        </div>
+        <div class="faq-item">
+          <h3>激活码怎么获取？</h3>
+          <p>到 <a href="/activate/">获取激活码</a> 页面扫码付款，激活码以短信发送；详见 <a href="/activate/guide.html">使用教程</a>。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. About -->
+  <section id="about" class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>关于</h2>
+        <p>本地优先，为古籍阅读而生</p>
+      </div>
+      <div class="about-grid">
+        <div class="about-card">
+          <h3>关于 PDFReader</h3>
+          <p>PDFReader 是一款本地优先的 PDF 阅读器，为竖排古籍阅读优化。阅读与本地 OCR 完全离线，翻译、OCR 与 Word 导出按需联网，解压即用、无需安装。</p>
+        </div>
+        <div class="about-card">
+          <h3>联系与反馈</h3>
+          <p>反馈问题、分享书籍、交流技术，欢迎加入交流群；激活与使用问题见教程。</p>
+          <div class="about-links">
+            <a class="btn btn-ghost" href="/activate/">获取激活码</a>
+            <a class="btn btn-ghost" href="/activate/#community">加入交流群</a>
+            <a class="btn btn-ghost" href="/activate/guide.html">使用教程</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 7. Footer -->
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>PDFReader · 交流群 1121668176</p>
+      <p class="footer-beian">
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">冀ICP备2026043906号</a>
+      </p>
+    </div>
+  </footer>
+
+</body>
+</html>

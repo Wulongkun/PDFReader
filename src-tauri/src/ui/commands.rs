@@ -13,6 +13,7 @@ use crate::{
     app::AppState,
     config::Config,
     library::{self, Library},
+    license,
     pdf::{extract, ocr, reader},
     translate::{ExtractedPage, TranslateRequest, TranslateResult},
 };
@@ -66,6 +67,12 @@ pub fn open_pdf_path(app: tauri::AppHandle, path: String) -> Result<OpenedPdf, S
 
     let name = library::file_stem_name(&path);
     Ok(open_pdf_impl(&app, &path, &name))
+}
+
+/// 取出冷启动时「文件关联 / 命令行」传入的待打开 PDF 路径（取走后清空，避免重复打开）。
+#[tauri::command]
+pub fn take_pending_open_file(state: State<AppState>) -> Option<String> {
+    state.pending_open_file.lock().unwrap().take()
 }
 
 /// 打开一个 PDF 的公共逻辑：记录日志 + 后台触发扫描件规范化，返回 `OpenedPdf`。
@@ -214,6 +221,25 @@ pub fn remove_book(state: State<'_, AppState>, path: String) -> Result<Library, 
     lib.books.retain(|b| b.path != path);
     lib.save().map_err(|e| e.to_string())?;
     Ok(lib.clone())
+}
+
+/// 书架封面拖动排序：按前端给出的顶层条目路径顺序重排 `books` 并持久化。
+/// paths 里没提到的条目（如拖动期间被其它入口新增的）保持原相对顺序追加在末尾。
+#[tauri::command]
+pub fn reorder_shelf(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
+    let mut lib = state.library.lock().map_err(|e| e.to_string())?;
+    let mut by_path: std::collections::HashMap<String, library::BookEntry> =
+        lib.books.drain(..).map(|b| (b.path.clone(), b)).collect();
+    let mut out = Vec::with_capacity(by_path.len());
+    for p in &paths {
+        if let Some(b) = by_path.remove(p) {
+            out.push(b);
+        }
+    }
+    out.extend(by_path.into_values());
+    lib.books = out;
+    lib.save().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 从「最近阅读」移除一条记录（只清历史，不删除书架条目或磁盘文件）。
@@ -523,16 +549,102 @@ pub fn get_config(state: State<'_, AppState>) -> Result<Config, String> {
 
 /// 保存配置到本地，并更新内存中的状态。
 #[tauri::command]
-pub fn set_config(state: State<'_, AppState>, config: Config) -> Result<(), String> {
+pub fn set_config(state: State<'_, AppState>, mut config: Config) -> Result<(), String> {
+    config.normalize(); // 空 base_url 回退默认，避免拼出相对 URL 报「网络连接失败」
+    // 授权信息由激活流程单独写入，设置对话框只管模型/OCR/排版；整体替换前保留已激活票据，
+    // 避免用户改个模型或排版方向就把 Pro 激活给抹掉。
+    let mut guard = state.config.lock().map_err(|e| e.to_string())?;
+    config.license = guard.license.clone();
     config.save().map_err(|e| e.to_string())?;
-    *state.config.lock().map_err(|e| e.to_string())? = config;
+    *guard = config;
     Ok(())
 }
 
-/// `ocr_image` 的参数：一张页面的 PNG data URL。
+/// 授权状态：前端据此显示「免费 / Pro」与激活提示。
+#[derive(serde::Serialize)]
+pub struct LicenseStatus {
+    pub pro: bool,
+    pub edition: String,
+    pub activated_at: Option<i64>,
+    pub message: String,
+}
+
+/// 返回当前授权状态（全离线：本地验票据签名 + 核对机器指纹）。
+#[tauri::command]
+pub fn get_license_status(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let mid = license::machine_id().unwrap_or_default();
+    if config.license.receipt.trim().is_empty() {
+        return Ok(LicenseStatus {
+            pro: false,
+            edition: "free".to_string(),
+            activated_at: None,
+            message: "免费版：导出 Word / 文本 / 译文需激活 Pro".to_string(),
+        });
+    }
+    match license::verify_receipt(&config.license.receipt, &mid) {
+        Ok(p) => Ok(LicenseStatus {
+            pro: true,
+            edition: p.edition,
+            activated_at: Some(p.activated_at),
+            message: "已激活 Pro".to_string(),
+        }),
+        Err(e) => Ok(LicenseStatus {
+            pro: false,
+            edition: "free".to_string(),
+            activated_at: None,
+            message: format!("授权无效：{e}"),
+        }),
+    }
+}
+
+/// 用激活码在线激活：本地预检 → Worker 验签 + 判窗口 → 存票据。
+#[tauri::command]
+pub async fn activate_license(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<LicenseStatus, String> {
+    // 本地先验格式，明显打错就不浪费一次网络请求（真伪由 Worker 判）。
+    license::validate_code(&code)?;
+    let mid = license::machine_id()?;
+    let receipt = license::activate_online(&code, &mid).await?;
+    // Worker 返回的票据必须验签通过且绑定本机，才落盘。
+    let payload = license::verify_receipt(&receipt, &mid)?;
+
+    {
+        let mut guard = state.config.lock().map_err(|e| e.to_string())?;
+        guard.license.code = code;
+        guard.license.receipt = receipt;
+        guard.license.machine_id = mid;
+        guard.save().map_err(|e| e.to_string())?;
+    }
+
+    Ok(LicenseStatus {
+        pro: true,
+        edition: payload.edition,
+        activated_at: Some(payload.activated_at),
+        message: "已激活 Pro".to_string(),
+    })
+}
+
+/// Pro 门控：导出类命令在入口处调用，未激活直接拒绝。
+fn require_pro(state: &State<'_, AppState>) -> Result<(), String> {
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    if license::is_pro(&config) {
+        Ok(())
+    } else {
+        Err("本功能为 Pro 版专属，请先在设置中激活".to_string())
+    }
+}
+
+/// `ocr_image` 的参数：一张页面（或公式裁剪区域）的 PNG data URL。
+/// `formula=true` 表示这是数字版 PDF 裁出的公式小图：`llm` 模式下用公式转写指令
+/// （输出 LaTeX），`glm` 模式照常走 layout_parsing（本身擅长公式）。
 #[derive(serde::Deserialize)]
 pub struct OcrRequest {
     pub png_data_url: String,
+    #[serde(default)]
+    pub formula: bool,
 }
 
 /// 对一张页面图片做 OCR（扫描版 PDF 用），按配置分派到本地 OCR 或大模型 OCR。
@@ -555,19 +667,43 @@ pub async fn ocr_image(
     ));
 
     if cfg.ocr.mode == "glm" {
-        let text = translator
+        let out = translator
             .ocr_glm(&request.png_data_url, &cfg)
             .await
             .map_err(|e| e.to_string())?;
-        return Ok(ocr::OcrPageResult { text, lines: Vec::new() });
+        // GLM-OCR 的竖排列（vertical_text 块）→ 转成 OcrLineBox 带回前端做悬停高亮。
+        let columns = out
+            .columns
+            .into_iter()
+            .map(|c| ocr::OcrLineBox {
+                text: c.text,
+                x: c.x0,
+                y: c.y0,
+                w: (c.x1 - c.x0).max(0.0),
+                h: (c.y1 - c.y0).max(0.0),
+            })
+            .collect::<Vec<_>>();
+        append_log(&format!(
+            "GLM-OCR 结果：text={} 字符，columns={}",
+            out.text.chars().count(),
+            columns.len()
+        ));
+        return Ok(ocr::OcrPageResult { text: out.text, lines: Vec::new(), columns });
     }
 
     if cfg.ocr.mode == "llm" {
-        let text = translator
-            .ocr(&request.png_data_url, &cfg)
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(ocr::OcrPageResult { text, lines: Vec::new() });
+        let text = if request.formula {
+            translator
+                .ocr_formula(&request.png_data_url, &cfg)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            translator
+                .ocr(&request.png_data_url, &cfg)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        return Ok(ocr::OcrPageResult { text, lines: Vec::new(), columns: Vec::new() });
     }
 
     // 本地 OCR 是阻塞调用（WinRT），放到阻塞线程池执行，避免卡住异步运行时。
@@ -629,9 +765,10 @@ pub struct ExportRequest {
 /// 弹出保存对话框，把文本写入 `.txt` 文件，返回保存路径。
 #[tauri::command]
 pub async fn export_text(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     request: ExportRequest,
 ) -> Result<String, String> {
+    require_pro(&state)?;
     let handle = rfd::AsyncFileDialog::new()
         .add_filter("文本文件", &["txt"])
         .set_file_name(&request.suggested_name)
@@ -705,6 +842,8 @@ pub async fn translate_paragraphs(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::task::JoinSet;
+
+    require_pro(&state)?;
 
     let (cfg, translator) = {
         let guard = state.config.lock().map_err(|e| e.to_string())?;
@@ -889,7 +1028,7 @@ async fn translate_protecting_math(
 /// 即可在 Word 里双击编辑。
 #[tauri::command]
 pub async fn export_docx(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     request: ExportDocxRequest,
 ) -> Result<String, String> {
     use docx_rs::{
@@ -897,6 +1036,8 @@ pub async fn export_docx(
         TableRow,
     };
     use crate::translate::latex::{self, MathSegment};
+
+    require_pro(&state)?;
 
     let handle = rfd::AsyncFileDialog::new()
         .add_filter("Word 文档", &["docx"])
@@ -1437,6 +1578,7 @@ pub async fn export_word_native(
     suggested_name: String,
     pages: Option<String>,
 ) -> Result<String, String> {
+    require_pro(&state)?;
     if !std::path::Path::new(&path).is_file() {
         return Err("未找到 PDF 文件".to_string());
     }
@@ -1494,6 +1636,7 @@ pub async fn export_word_translated_native(
     suggested_name: String,
     pages: Option<String>,
 ) -> Result<String, String> {
+    require_pro(&state)?;
     if !std::path::Path::new(&path).is_file() {
         return Err("未找到 PDF 文件".to_string());
     }

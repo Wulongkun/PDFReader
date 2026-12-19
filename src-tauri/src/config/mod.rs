@@ -14,6 +14,7 @@ pub struct Config {
     pub ocr: OcrConfig,
     pub viewer: ViewerConfig,
     pub word: NativeWordConfig,
+    pub license: LicenseConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +73,17 @@ pub struct NativeWordConfig {
     pub formula_format: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LicenseConfig {
+    /// 用户输入的激活码（仅回填展示用，真正的授权凭据是 `receipt`）。
+    pub code: String,
+    /// Worker 签发的激活票据（base64url 编码的 `payload ‖ 签名`）。
+    pub receipt: String,
+    /// 激活时绑定的机器指纹（Windows MachineGuid）。
+    pub machine_id: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -79,6 +91,17 @@ impl Default for Config {
             ocr: OcrConfig::default(),
             viewer: ViewerConfig::default(),
             word: NativeWordConfig::default(),
+            license: LicenseConfig::default(),
+        }
+    }
+}
+
+impl Default for LicenseConfig {
+    fn default() -> Self {
+        Self {
+            code: String::new(),
+            receipt: String::new(),
+            machine_id: String::new(),
         }
     }
 }
@@ -153,9 +176,20 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text)
+        let mut cfg: Self = serde_json::from_str(&text)
             .with_context(|| format!("解析配置文件失败：{}", path.display()))?;
+        cfg.normalize();
         Ok(cfg)
+    }
+
+    /// 规范化关键字段：空 `base_url` 回退到 DeepSeek 默认地址。
+    ///
+    /// 否则请求 URL 会拼成相对路径 `/chat/completions`，reqwest 直接失败，
+    /// 且报错统一显示为「网络连接失败」，误导排查方向。
+    pub fn normalize(&mut self) {
+        if self.translate.base_url.trim().is_empty() {
+            self.translate.base_url = TranslateConfig::default().base_url;
+        }
     }
 
     pub fn save(&self) -> Result<()> {

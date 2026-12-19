@@ -1,9 +1,9 @@
 :root {
   --border: #e2e8f0;
-  --bg: #f6f8fb;
+  --bg: #eef1f6;
   --panel: #fff;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
+  --accent: #2f5fe0;
+  --accent-hover: #244fbf;
   --text: #1e293b;
   --text-muted: #64748b;
   --text-faint: #94a3b8;
@@ -29,11 +29,8 @@ body {
   display: flex;
   flex-direction: column;
   font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-  /* 毛玻璃需要背后有可被模糊的纹理：一层柔和渐变 + 角落的淡彩光晕，透出玻璃面板。 */
-  background:
-    radial-gradient(1100px 520px at 12% -8%, rgba(59, 130, 246, 0.12), transparent 60%),
-    radial-gradient(900px 460px at 108% 108%, rgba(139, 92, 246, 0.10), transparent 60%),
-    linear-gradient(165deg, #f2f5fa 0%, #e8edf5 42%, #eef2f9 100%);
+  /* 扁平纯色底；玻璃面板（工具栏/弹窗/下拉）仍用 backdrop-filter 模糊其背后滚动的内容。 */
+  background: var(--bg);
   color: var(--text);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -62,9 +59,9 @@ input, textarea, select, [contenteditable] { user-select: text; }
   align-items: center;
   gap: 6px;
   flex-wrap: nowrap;
+  /* 工具栏占满程序全宽：不再为右侧翻译侧栏预留宽度（侧栏在工具栏下方，不会重叠），
+     按钮组一直排到窗口右缘。放不下时由 overflow 收纳系统把低频按钮收进「更多」。 */
   padding: 8px 20px;
-  /* 右侧让出侧边栏宽度 + viewer 的 20px 内边距，使菜单栏最右侧（设置图标）与 PDF 画布右缘对齐。 */
-  padding-right: calc(var(--sidebar-w) + 20px);
   /* backdrop-filter 会让工具栏成为独立层叠上下文，把下拉菜单的 z-index 困在内部；
      这里显式抬升，确保「更多」下拉等浮层盖在 PDF 之上。 */
   position: relative;
@@ -110,18 +107,18 @@ input, textarea, select, [contenteditable] { user-select: text; }
 .toolbar .icon-btn:hover:not(:disabled) { background: #eef2ff; border-color: transparent; color: var(--accent); }
 .toolbar .icon-btn:active:not(:disabled) { transform: scale(0.92); }
 
-/* 主要功能：打开 PDF（实心渐变主按钮，醒目） */
+/* 主要功能：打开 PDF（实心主按钮，醒目） */
 .toolbar .btn-open {
   border-color: transparent;
   color: #fff;
   font-weight: 600;
-  background: linear-gradient(135deg, var(--accent), var(--accent-hover));
-  box-shadow: 0 2px 6px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  background: var(--accent);
+  box-shadow: 0 1px 2px rgba(59, 130, 246, 0.35);
 }
 .toolbar .btn-open:hover:not(:disabled) {
   border-color: transparent;
-  background: linear-gradient(135deg, var(--accent-hover), #1d4ed8);
-  box-shadow: 0 4px 12px rgba(59, 130, 246, 0.45);
+  background: var(--accent-hover);
+  box-shadow: 0 2px 6px rgba(59, 130, 246, 0.45);
   transform: translateY(-1px);
 }
 
@@ -133,7 +130,7 @@ input, textarea, select, [contenteditable] { user-select: text; }
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(59, 130, 246, 0.35);
 }
-.toolbar .btn-primary:hover:not(:disabled) { background: #2563eb; border-color: #2563eb; }
+.toolbar .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 /* 空间不足时，导出按钮先收起文字、只留图标（由 overflow 逻辑加 .compact 类） */
 .toolbar.compact .btn-primary .btn-text { display: none; }
 
@@ -195,19 +192,9 @@ input, textarea, select, [contenteditable] { user-select: text; }
 .status .status-close:hover { background: #eef2ff; color: var(--accent); }
 .status .status-close .icon { width: 11px; height: 11px; }
 
-/* 非阅读模式（翻译栏展开、工具栏右侧为其预留 380px）时，提示浮到设置按钮旁的预留区、
-   靠左紧挨设置按钮：翻译栏其实在工具栏下方，并不遮挡提示，此前却被这段预留宽度挤成 "…"。
-   浮起后按预留区宽度显示完整文本，仅在真放不下时才省略。
-   overflowing() 会排除该绝对定位元素，故不会因它把按钮误收进「更多」。 */
-body:not(.reading):not(.rtl) .status,
-body.rtl.toc-left:not(.reading) .status {
-  position: absolute;
-  left: calc(100% - var(--sidebar-w) - 20px + 8px);
-  top: 50%;
-  transform: translateY(-50%);
-  margin-left: 0;
-  max-width: calc(var(--sidebar-w) - 28px);
-}
+/* 状态徽章统一走流内布局（跟在「设置」后靠右，过长自身省略）：
+   此前竖排 toc-left 用绝对定位浮层贴预留区，现预留已移除、全宽工具栏下流内即可，
+   且 overflowing() 会把它纳入测量——放不下时收按钮给它腾位置，不会遮挡任何按钮。 */
 
 main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
@@ -215,7 +202,7 @@ main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
   flex: 1;
   overflow: auto;
   padding: 20px;
-  background: linear-gradient(180deg, #e9eef6 0%, #dfe6f0 100%);
+  background: #e9eef6;
   scroll-padding-top: 20px;
 }
 #pdf-pages {
@@ -367,6 +354,53 @@ body.is-panning, body.is-panning * { cursor: grabbing !important; user-select: n
   padding: 0 2px;
 }
 
+/* 竖排「识别文字栏」：每列一个块，悬停时在 PDF 画布上高亮对应列 */
+#text-content .extract-col {
+  padding: 5px 9px;
+  margin: 3px 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  line-height: 1.65;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+#text-content .extract-col:hover {
+  background: rgba(59, 130, 246, 0.09);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+#text-content .extract-col-text { white-space: normal; word-break: break-all; }
+
+/* PDF 页面上叠加的列高亮（绝对定位，随页面一起滚动/缩放） */
+.col-highlight {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: rgba(59, 130, 246, 0.15);
+  border-left: 2px solid rgba(59, 130, 246, 0.72);
+  border-right: 2px solid rgba(59, 130, 246, 0.72);
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+/* 竖排列导航的「当前列」常亮高亮：纯底色，随页面一起滚动/缩放。 */
+.col-current {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  background: rgba(47, 95, 224, 0.16);
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+/* 横排行导航的「当前行」高亮：横向色带，覆盖整行文字。 */
+.line-current {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  background: rgba(47, 95, 224, 0.16);
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+
 dialog {
   border: 1px solid rgba(226, 232, 240, 0.85);
   border-radius: 16px;
@@ -436,7 +470,7 @@ dialog button {
 dialog button:hover { background: #eef2ff; border-color: var(--accent); }
 dialog button:active { transform: translateY(1px); }
 dialog button[type="submit"] { background: var(--accent); color: #fff; border-color: var(--accent); }
-dialog button[type="submit"]:hover { background: #2563eb; border-color: #2563eb; }
+dialog button[type="submit"]:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 
 /* 左侧目录侧边栏（可展开 / 收起） */
 #toc-panel {
@@ -486,7 +520,7 @@ dialog button[type="submit"]:hover { background: #2563eb; border-color: #2563eb;
   flex-shrink: 0;
 }
 .toc-item:hover { background: #eef2ff; }
-.toc-item.active { background: #dbeafe; }
+.toc-item.active { background: #e0e8ff; }
 .toc-title { flex: 1; word-break: break-word; }
 .toc-page { color: #94a3b8; font-size: 12px; flex-shrink: 0; }
 .toc-generate { flex-basis: 100%; margin: 8px 0 0; padding: 6px 0; border: none; font-size: 13px; font-weight: 400; justify-content: flex-start; text-align: left; }
@@ -859,14 +893,8 @@ body.rtl.toc-double.sidebar-open #toc-panel { left: var(--sidebar-w); }
 }
 body.rtl.toc-top .toc-resize { display: block; }
 
-/* 竖排时目录为悬浮层，工具栏无需为右侧留白 */
-body.rtl .toolbar,
-body.rtl.reading .toolbar {
-  padding-right: 20px;
-}
-/* 左侧位置与横排一致（翻译栏在右），工具栏右侧要为翻译栏留白 */
-body.rtl.toc-left .toolbar { padding-right: calc(var(--sidebar-w) + 20px); }
-body.rtl.toc-left.reading .toolbar { padding-right: 20px; }
+/* 工具栏已占满全宽（不再为翻译栏预留右侧宽度），横排/竖排统一 20px 边距，
+   无需按目录位置分别预留。 */
 
 /* ===== 悬浮翻译栏（竖排 + 顶部/双栏目录）：绝对定位浮在 PDF 上，展开/收起不改画布尺寸 ===== */
 
@@ -1060,16 +1088,16 @@ body.shelf-mode main { display: none; }
   border-color: transparent;
   color: #fff;
   font-weight: 600;
-  background: linear-gradient(135deg, var(--accent), var(--accent-hover));
-  box-shadow: 0 2px 6px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  background: var(--accent);
+  box-shadow: 0 1px 2px rgba(59, 130, 246, 0.35);
   transition: background 0.14s, box-shadow 0.14s, transform 0.14s;
 }
 .shelf-header .shelf-settings { padding: 6px 8px; }
 .shelf-header .shelf-settings .icon { width: 18px; height: 18px; }
 .shelf-header .btn-open:hover {
   border-color: transparent;
-  background: linear-gradient(135deg, var(--accent-hover), #1d4ed8);
-  box-shadow: 0 4px 12px rgba(59, 130, 246, 0.45);
+  background: var(--accent-hover);
+  box-shadow: 0 2px 6px rgba(59, 130, 246, 0.45);
   transform: translateY(-1px);
 }
 
@@ -1112,6 +1140,28 @@ body.shelf-mode main { display: none; }
   cursor: pointer;
   transition: box-shadow 0.15s, transform 0.15s, border-color 0.15s;
 }
+/* 封面拖动排序（Pointer 实现）：可排序网格的卡片显示抓手光标 */
+.shelf-grid.sortable .shelf-card { cursor: grab; }
+.shelf-grid.sortable .shelf-card:active { cursor: grabbing; }
+/* 原卡片退为半透明虚线占位，提示松手后的落点 */
+.shelf-card.sorting-source {
+  opacity: 0.35;
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+/* 浮起的克隆卡片：浮在页面最顶层跟手移动；放大 + 投影 = 手机图标拖动的「抬起」感 */
+.shelf-card.shelf-card-ghost {
+  position: fixed;
+  z-index: 999;
+  margin: 0;
+  pointer-events: none;
+  animation: none;           /* 克隆进 body 会重放入场动画，禁掉 */
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+.shelf-card.shelf-card-ghost.lifted {
+  transform: scale(1.07);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.30);
+}
 .shelf-card:hover {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
   transform: translateY(-2px);
@@ -1128,8 +1178,16 @@ body.shelf-mode main { display: none; }
   align-items: center;
   justify-content: center;
 }
-.cover-book { background: linear-gradient(135deg, #f1f5f9, #e2e8f0); }
-.cover img.cover-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cover-book { background: #f1f5f9; }
+.cover img.cover-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.folder-badge {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  display: flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 8px;
+  background: var(--glass-strong); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+}
+.folder-badge .icon { width: 15px; height: 15px; color: #f59e0b; }
 .cover-folder .folder-icon { width: 54px; height: 54px; color: #f59e0b; stroke-width: 1.5; }
 .cover-error::after {
   content: '无预览';
@@ -1238,6 +1296,32 @@ main.view-in {
   .toolbar button, .shelf-card, dialog button { transition: none; }
 }
 
+/* ===== 授权（Pro 门控） ===== */
+
+/* 设置里的授权区块。 */
+.license-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f8fafc;
+}
+.license-box .h3-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #334155;
+}
+.license-box .h3-label .icon { width: 14px; height: 14px; color: var(--accent); }
+.license-status { font-size: 12px; color: var(--text-muted); margin: 0; }
+.license-row { display: flex; gap: 8px; }
+.license-row input { flex: 1; }
+.license-row .btn { flex: none; }
+
 /* ===== 设置分页：左侧分类栏 + 右侧内容面板 ===== */
 #settings { width: 660px; }
 .settings-layout {
@@ -1320,7 +1404,7 @@ main.view-in {
 /* 「配置路径」提示与「用户手册」按钮移到了授权框下方，按钮不随面板拉伸。 */
 .settings-panel[data-panel="about"] > .btn-manual { align-self: flex-start; }
 /* 关于面板里的捐赠 / 加群二维码。 */
-.about-qr-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 2px; }
+.about-qr-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 2px; }
 .about-qr-card {
   display: flex; flex-direction: column; align-items: center; gap: 6px;
   padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: #f8fafc;
@@ -1328,5 +1412,14 @@ main.view-in {
 .about-qr-title { font-size: 13px; font-weight: 700; color: #334155; margin: 0; }
 .about-qr { width: 130px; height: auto; border-radius: 6px; background: #fff; }
 .about-qr-caption { font-size: 12px; color: var(--text-muted); margin: 0; }
+.about-qr-grid.hidden { display: none; }
+.about-join-card { justify-content: center; gap: 10px; }
+#btn-join-group {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 18px; border: 1px solid var(--accent); border-radius: 8px;
+  background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+#btn-join-group:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+#btn-join-group .icon { width: 15px; height: 15px; }
 
 

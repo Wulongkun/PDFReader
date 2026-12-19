@@ -29,13 +29,15 @@ pub struct OcrLineBox {
     pub h: f32,
 }
 
-/// 一页 OCR 的结果：整页文本 + 逐行包围盒。
+/// 一页 OCR 的结果：整页文本 + 逐行包围盒 + 竖排列（GLM-OCR 提供，供前端悬停高亮）。
 /// 前端用 `lines`（有则优先）还原排版（字号 / 行距 / 居中 / 双栏 / 标题层级），
-/// `text` 作为无包围盒时的回退（如大模型 OCR）。
+/// `text` 作为无包围盒时的回退（如大模型 OCR）；`columns` 仅竖排 OCR（GLM）填充。
 #[derive(Clone, Debug, Serialize)]
 pub struct OcrPageResult {
     pub text: String,
     pub lines: Vec<OcrLineBox>,
+    #[serde(default)]
+    pub columns: Vec<OcrLineBox>,
 }
 
 /// 对一张 PNG 图片（原始字节）做 OCR，返回整页文本与逐行包围盒。
@@ -49,6 +51,7 @@ pub fn ocr_image(png_bytes: &[u8], lang: &str) -> Result<OcrPageResult> {
     Ok(OcrPageResult {
         text: text.trim().to_string(),
         lines,
+        columns: Vec::new(),
     })
 }
 

@@ -26,6 +26,15 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "name": "PDF 文档",
+        "description": "PDF 文件",
+        "role": "Viewer",
+        "mimeType": "application/pdf"
+      }
+    ],
     "resources": {
       "../../pdfomml/rust/pdfomml/sidecar/pdfomml/": "pdfomml/"
     },

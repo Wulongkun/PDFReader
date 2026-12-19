@@ -18,6 +18,8 @@ pub struct AppState {
     pub library: Mutex<Library>,
     /// 排版方向检测结果缓存（内存中），由 `get_orientation` / `set_orientation` 读写。
     pub orientation: Mutex<OrientationCache>,
+    /// 冷启动时由「文件关联 / 命令行参数」传入的待打开 PDF 路径（前端启动后取走并清空）。
+    pub pending_open_file: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -52,6 +54,7 @@ impl AppState {
             translator: TranslateClient::new(),
             library: Mutex::new(library),
             orientation: Mutex::new(orientation),
+            pending_open_file: Mutex::new(None),
         }
     }
 }
