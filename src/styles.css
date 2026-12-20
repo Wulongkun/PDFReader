@@ -448,41 +448,26 @@ body.is-panning, body.is-panning * { cursor: grabbing !important; user-select: n
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 #text-content .extract-col:hover {
-  background: rgba(59, 130, 246, 0.09);
-  border-color: rgba(59, 130, 246, 0.28);
+  background: rgba(47, 95, 224, 0.1);
+  border-color: rgba(47, 95, 224, 0.4);
 }
 #text-content .extract-col-text { white-space: normal; word-break: break-all; }
 
-/* PDF 页面上叠加的列高亮（绝对定位，随页面一起滚动/缩放） */
-.col-highlight {
-  position: absolute;
-  z-index: 2;
-  pointer-events: none;
-  background: rgba(59, 130, 246, 0.15);
-  border-left: 2px solid rgba(59, 130, 246, 0.72);
-  border-right: 2px solid rgba(59, 130, 246, 0.72);
-  border-radius: 2px;
-  box-sizing: border-box;
-}
-
-/* 竖排列导航的「当前列」常亮高亮：纯底色，随页面一起滚动/缩放。 */
-.col-current {
-  position: absolute;
-  z-index: 3;
-  pointer-events: none;
-  background: rgba(47, 95, 224, 0.16);
-  border-radius: 3px;
-  box-sizing: border-box;
-}
-/* 横排行导航的「当前行」高亮：横向色带，覆盖整行文字。 */
+/* PDF 上的列/行高亮统一为同一套视觉语言：柔和蓝色底 + 清晰描边 + 小圆角 */
+.col-highlight,
+.col-current,
 .line-current {
   position: absolute;
-  z-index: 3;
   pointer-events: none;
-  background: rgba(47, 95, 224, 0.16);
-  border-radius: 3px;
   box-sizing: border-box;
+  background: rgba(47, 95, 224, 0.18);
+  border: 1.5px solid rgba(47, 95, 224, 0.78);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(47, 95, 224, 0.08);
 }
+.col-highlight { z-index: 2; }
+.col-current,
+.line-current { z-index: 3; }
 
 dialog {
   border: 1px solid var(--border);

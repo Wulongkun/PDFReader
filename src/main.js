@@ -2266,22 +2266,39 @@ function extractTextItems(items) {
   for (const it of items) {
     if (!('str' in it) || !it.str.trim()) continue;
     const t = it.transform;
-    const x = t[4];
+    const x = t[4], y = t[5];
     const a = t[0] || 0, b = t[1] || 0;
+    const c = t[2] || 0, d = t[3] || 0;
     const rotated = Math.abs(b) > Math.abs(a); // 与 detectVertical 同一判定：|b|>|a| 视为 90° 旋转
     // 水平字形宽度：旋转时字体高度即水平跨度，未旋转时用 advance 宽度。
     const xw = rotated ? (it.height || it.width || 0) : (it.width || it.height || 0);
+    // 用文字矩阵方向计算字形完整包围盒：基线方向 u 沿 advance 铺开，字形向上方向 v 承载字高。
+    // 这样旋转 90° 的竖排文字也能覆盖整列首尾字符，不再只按基线 y 计算导致上下漏高亮。
+    const len = Math.hypot(a, b) || 1;
+    const ux = a / len, uy = b / len;
+    const clen = Math.hypot(c, d) || len;
+    const vx = c / clen, vy = d / clen;
+    const adv = it.width || 0;
+    const size = it.height || len;
+    const asc = size * 0.9, desc = size * 0.28;
+    const ex = x + ux * adv, ey = y + uy * adv;
+    const bxs = [x + vx * asc, x - vx * desc, ex + vx * asc, ex - vx * desc];
+    const bys = [y + vy * asc, y - vy * desc, ey + vy * asc, ey - vy * desc];
     list.push({
       str: it.str,
       x0: x,
       x1: x + (it.width || 0),
-      y: t[5],
-      size: it.height || Math.max(Math.abs(t[0]), Math.abs(t[3])),
+      y,
+      size,
       bold: /bold/i.test(it.fontName || ''),
       italic: /italic|oblique/i.test(it.fontName || ''),
       math: isMathFont(it.fontName),
       rotated,
       xw,
+      bx0: Math.min(...bxs),
+      bx1: Math.max(...bxs),
+      by0: Math.min(...bys),
+      by1: Math.max(...bys),
     });
   }
   return list;
@@ -2337,13 +2354,21 @@ function detectVerticalColumns(items) {
       // 未旋转（字符正立堆叠）时 x0 即左缘，直接用 [min, max+colW]。
       const rot = c.filter((i) => i.rotated).length > c.length / 2;
       const centerX = (Math.min(...xs) + Math.max(...xs)) / 2;
-      const x0 = rot ? centerX - colW / 2 : Math.min(...xs);
-      const x1 = rot ? centerX + colW / 2 : Math.max(...xs) + colW;
+      const x0Fallback = rot ? centerX - colW / 2 : Math.min(...xs);
+      const x1Fallback = rot ? centerX + colW / 2 : Math.max(...xs) + colW;
+      // 用字形真实包围盒取列几何：覆盖首尾字符的字高/升降部，避免上下两端高亮漏盖。
+      const colSize = median(c.map((i) => i.size)) || charW;
+      const padY = colSize * 0.08;
+      const bx0 = Math.min(...c.map((i) => (i.bx0 != null ? i.bx0 : x0Fallback)));
+      const bx1 = Math.max(...c.map((i) => (i.bx1 != null ? i.bx1 : x1Fallback)));
+      const by0 = Math.min(...c.map((i) => (i.by0 != null ? i.by0 : i.y - colSize * 0.28))) - padY;
+      const by1 = Math.max(...c.map((i) => (i.by1 != null ? i.by1 : i.y + colSize * 0.9))) + padY;
       return {
-        x0, x1,
-        y0: Math.min(...c.map((i) => i.y)),
-        y1: Math.max(...c.map((i) => i.y)),
-        size: median(c.map((i) => i.size)),
+        x0: bx0,
+        x1: bx1,
+        y0: by0,
+        y1: by1,
+        size: colSize,
         text: byY.map((i) => i.str).join('').trim(),
         items: byY,
       };
@@ -2434,14 +2459,19 @@ function buildLines(items, center) {
       // 一律剔除，避免公式乱码或 LaTeX 碎片混进提取与翻译结果。
       // 文字版 PDF 若需识别公式，由云端引擎整页转图片走 GLM（见 extractCurrentPage）。
       const text = part.filter((i) => !i.math).map((i) => i.str).join(' ').trim();
+      const lineSize = Math.max(...part.map((i) => i.size));
+      const lineY0 = Math.min(...part.map((i) => (i.by0 != null ? i.by0 : i.y - (i.size || 8) * 0.28)));
+      const lineY1 = Math.max(...part.map((i) => (i.by1 != null ? i.by1 : i.y + (i.size || 8) * 0.9)));
       lines.push({
         y: part[0].y,
         text,
-        size: Math.max(...part.map((i) => i.size)),
+        size: lineSize,
         bold: part.some((i) => i.bold),
         italic: part.some((i) => i.italic),
-        x0: Math.min(...part.map((i) => i.x0)),
-        x1: Math.max(...part.map((i) => i.x1)),
+        x0: Math.min(...part.map((i) => (i.bx0 != null ? i.bx0 : i.x0))),
+        x1: Math.max(...part.map((i) => (i.bx1 != null ? i.bx1 : i.x1))),
+        y0: lineY0,
+        y1: lineY1,
       });
     }
   }
@@ -3157,14 +3187,23 @@ async function extractCurrentPage(withOcr, pageNo) {
     const blocks = result.text && result.text.trim() ? parseMarkdownBlocks(result.text) : [];
     const vp1 = page.getViewport({ scale: 1 });
     const columns = result.columns
-      .map((c) => ({
-        // 像素坐标（左上原点、y 向下）→ PDF 用户坐标（pt、y 向上）
-        x0: c.x / scale,
-        x1: (c.x + c.w) / scale,
-        y1: vp1.height - c.y / scale,
-        y0: vp1.height - (c.y + c.h) / scale,
-        text: (c.text || '').trim(),
-      }))
+      .map((c) => {
+        // OCR 包围盒通常贴得很紧，首尾字符容易被裁掉：上下左右留出少量余量并限制在页内。
+        const padX = Math.max(1, c.w * 0.05);
+        const padY = Math.max(3, c.w * 0.22, c.h * 0.01);
+        const px0 = Math.max(0, c.x - padX);
+        const px1 = Math.min(vp1.width * scale, c.x + c.w + padX);
+        const pyTop = Math.max(0, c.y - padY);
+        const pyBot = Math.min(vp1.height * scale, c.y + c.h + padY);
+        return {
+          // 像素坐标（左上原点、y 向下）→ PDF 用户坐标（pt、y 向上）
+          x0: px0 / scale,
+          x1: px1 / scale,
+          y1: vp1.height - pyTop / scale,
+          y0: vp1.height - pyBot / scale,
+          text: (c.text || '').trim(),
+        };
+      })
       .filter((c) => c.text)
       .sort((a, b) => b.x0 - a.x0); // 竖排从右往左阅读
     if (columns.length >= 2) return { blocks, columns };
@@ -3236,28 +3275,40 @@ function clearColHighlight() {
   colHighlightKey = null;
 }
 
+// 创建统一的高亮层：PDF 坐标 → CSS 像素，外扩 2px（避免边框压住首尾字形）并限制在页面内。
+function createHighlightLayer(className, pageNo, x0, x1, y0, y1) {
+  const wrap = state.pageEls && state.pageEls[pageNo - 1];
+  const vp1 = state.vp1Cache && state.vp1Cache[pageNo - 1];
+  if (!wrap || !vp1) return null;
+  const scale = currentScale();
+  if (!(scale > 0)) return null;
+  const cx0 = Math.max(0, Math.min(vp1.width, x0));
+  const cx1 = Math.max(0, Math.min(vp1.width, x1));
+  const cy0 = Math.max(0, Math.min(vp1.height, y0));
+  const cy1 = Math.max(0, Math.min(vp1.height, y1));
+  if (!(cx1 > cx0 && cy1 > cy0)) return null;
+  const pageW = vp1.width * scale, pageH = vp1.height * scale;
+  const pad = 2;
+  const left = Math.max(0, cx0 * scale - pad);
+  const right = Math.min(pageW, cx1 * scale + pad);
+  const top = Math.max(0, (vp1.height - cy1) * scale - pad);
+  const bottom = Math.min(pageH, (vp1.height - cy0) * scale + pad);
+  if (right - left <= 0 || bottom - top <= 0) return null;
+  const div = document.createElement('div');
+  div.className = className;
+  div.style.left = left + 'px';
+  div.style.top = top + 'px';
+  div.style.width = (right - left) + 'px';
+  div.style.height = (bottom - top) + 'px';
+  wrap.appendChild(div);
+  return div;
+}
+
 // 在指定页（1-based）上高亮一列（几何为 PDF 用户坐标，y 向上）。
 // 注意：不重置 colHighlightKey——同列内移动时由调用方用 key 去重，避免反复重建闪烁。
 function showColHighlight(pageNo, x0, x1, y0, y1) {
   if (colHighlightEl) { try { colHighlightEl.remove(); } catch { /* 已随页面重建移除 */ } colHighlightEl = null; }
-  const wrap = state.pageEls && state.pageEls[pageNo - 1];
-  const vp1 = state.vp1Cache && state.vp1Cache[pageNo - 1];
-  if (!wrap || !vp1) return;
-  const scale = currentScale();
-  const left = Math.max(0, x0 * scale);
-  const right = Math.min(vp1.width, x1) * scale;
-  const top = (vp1.height - y1) * scale;   // PDF y 向上 → CSS y 向下
-  const height = (y1 - y0) * scale;
-  if (right - left <= 0 || height <= 0) return;
-
-  const div = document.createElement('div');
-  div.className = 'col-highlight';
-  div.style.left = left + 'px';
-  div.style.top = top + 'px';
-  div.style.width = (right - left) + 'px';
-  div.style.height = height + 'px';
-  wrap.appendChild(div);
-  colHighlightEl = div;
+  colHighlightEl = createHighlightLayer('col-highlight', pageNo, x0, x1, y0, y1);
 }
 
 // ===== 竖排列导航：↓/↑ 或点击在列间移动，始终高亮当前列，读竖排古籍不串行 =====
@@ -3273,23 +3324,7 @@ function clearColCurrent() {
 function showColCurrent(pageNo, col) {
   clearColCurrent();
   if (!state.highlightOn) return;
-  const wrap = state.pageEls && state.pageEls[pageNo - 1];
-  const vp1 = state.vp1Cache && state.vp1Cache[pageNo - 1];
-  if (!wrap || !vp1) return;
-  const scale = currentScale();
-  const left = Math.max(0, col.x0 * scale);
-  const right = Math.min(vp1.width, col.x1) * scale;
-  const top = (vp1.height - col.y1) * scale;
-  const height = (col.y1 - col.y0) * scale;
-  if (right - left <= 0 || height <= 0) return;
-  const div = document.createElement('div');
-  div.className = 'col-current';
-  div.style.left = left + 'px';
-  div.style.top = top + 'px';
-  div.style.width = (right - left) + 'px';
-  div.style.height = height + 'px';
-  wrap.appendChild(div);
-  colCurrentEl = div;
+  colCurrentEl = createHighlightLayer('col-current', pageNo, col.x0, col.x1, col.y0, col.y1);
 }
 
 // 页面重建/缩放后按当前光标重新定位常亮高亮（旧元素已随重建销毁）。
@@ -3666,23 +3701,7 @@ function clearLineCurrent() {
 function showLineCurrent(pageNo, line) {
   clearLineCurrent();
   if (!state.highlightOn) return;
-  const wrap = state.pageEls && state.pageEls[pageNo - 1];
-  const vp1 = state.vp1Cache && state.vp1Cache[pageNo - 1];
-  if (!wrap || !vp1) return;
-  const scale = currentScale();
-  const left = Math.max(0, line.x0 * scale);
-  const right = Math.min(vp1.width, line.x1) * scale;
-  const top = (vp1.height - line.y1) * scale;
-  const height = (line.y1 - line.y0) * scale;
-  if (right - left <= 0 || height <= 0) return;
-  const div = document.createElement('div');
-  div.className = 'line-current';
-  div.style.left = left + 'px';
-  div.style.top = top + 'px';
-  div.style.width = (right - left) + 'px';
-  div.style.height = height + 'px';
-  wrap.appendChild(div);
-  lineCurrentEl = div;
+  lineCurrentEl = createHighlightLayer('line-current', pageNo, line.x0, line.x1, line.y0, line.y1);
 }
 
 // 页面重建/缩放后按当前光标重新定位当前行高亮。
@@ -3747,7 +3766,13 @@ function detectHorizontalLines(items, vp1) {
     const size = l.size || 8;
     // buildLines 用空格连接英文词；去掉 CJK 字间的空格，中文阅读/翻译更自然。
     const text = l.text.replace(/([　-〿一-鿿＀-￯])\s+(?=[　-〿一-鿿＀-￯])/g, '$1');
-    return { x0: l.x0, x1: l.x1, y0: l.y - size * 0.3, y1: l.y + size * 0.7, text };
+    return {
+      x0: l.x0, x1: l.x1,
+      // 用字形包围盒，完整覆盖字顶与字底（首行/末行不再漏高亮）。
+      y0: l.y0 != null ? l.y0 : l.y - size * 0.28,
+      y1: l.y1 != null ? l.y1 : l.y + size * 0.9,
+      text,
+    };
   }).filter((l) => l.text);
 }
 
