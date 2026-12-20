@@ -976,23 +976,9 @@ body.rtl:not(.toc-left) #sidebar.collapsed {
 /* 阅读模式下悬浮翻译栏也不 display:none，仍由 collapsed 控制显隐，从而能正常弹出。 */
 body.rtl:not(.toc-left).reading #sidebar { display: flex; }
 
-/* 悬浮翻译栏头部（标题 + 固定 + 收起），仅悬浮态显示；横排/左侧目录保持原样。 */
-.sidebar-head {
-  display: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  background: var(--panel-soft);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-body.rtl:not(.toc-left) .sidebar-head { display: flex; }
-.sidebar-head .icon { width: 15px; height: 15px; }
-.sidebar-actions { display: inline-flex; align-items: center; gap: 2px; }
-.sidebar-head button {
+/* 侧栏固定/收起按钮放在「原文 / 提取文本」标题栏右侧（不再单独占用一行标题）。 */
+.sidebar-actions { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+.panel h3 .sidebar-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1006,8 +992,8 @@ body.rtl:not(.toc-left) .sidebar-head { display: flex; }
   cursor: pointer;
   transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
-.sidebar-head button:hover { background: #eef2ff; color: var(--accent); }
-/* 固定按钮激活态：高亮 + 图标填充，表示翻译栏已固定在左侧。 */
+.panel h3 .sidebar-actions button:hover:not(:disabled) { background: #eef2ff; color: var(--accent); }
+/* 固定按钮激活态：高亮 + 图标填充，表示侧栏已固定在左侧。 */
 #btn-sidebar-pin.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 #btn-sidebar-pin.active .icon { fill: currentColor; }
 
@@ -1450,21 +1436,12 @@ main.view-in {
 /* 关于面板里的捐赠 / 加群二维码。 */
 .about-qr-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 2px; }
 .about-qr-card {
-  display: flex; flex-direction: column; align-items: center; gap: 6px;
-  padding: 12px; border: 1px solid var(--border); border-radius: 6px; background: #f8fafc;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: #f8fafc;
 }
 .about-qr-title { font-size: 13px; font-weight: 700; color: #334155; margin: 0; }
-.about-qr { width: 130px; height: auto; border-radius: 4px; background: #fff; }
+.about-qr { width: 108px; height: auto; border-radius: 4px; background: #fff; }
 .about-qr-caption { font-size: 12px; color: var(--text-muted); margin: 0; }
-.about-qr-grid.hidden { display: none; }
-.about-join-card { justify-content: center; gap: 10px; }
-#btn-join-group {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  padding: 9px 18px; border: 1px solid var(--accent); border-radius: 6px;
-  background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
-}
-#btn-join-group:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-#btn-join-group .icon { width: 15px; height: 15px; }
 
 /* ===== 响应式：窄窗口收缩侧栏宽度，避免正文区被挤得过窄 ===== */
 @media (max-width: 1024px) {

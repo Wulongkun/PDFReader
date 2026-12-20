@@ -20,6 +20,7 @@ const state = {
   scale: 1.2,
   fitScale: null,
   extractedText: '',
+  extractedPage: null,
   extractedColumns: [], // 竖排识别文字栏：按列聚簇的结果（含几何，供悬停高亮）
   pageEls: [],
   tocItems: null,
@@ -618,8 +619,15 @@ async function detectVerticalByProjection(page) {
   while (bottom > top && row[bottom] < rowTh) bottom--;
   while (left < W && col[left] < colTh) left++;
   while (right > left && col[right] < colTh) right--;
-  const rowRuns = countRuns(row, top, bottom, rowTh);
-  const colRuns = countRuns(col, left, right, colTh);
+  // 页边框/界行等贯穿线条会在所有列缝里留下恒定墨迹。以内容区峰值为基准取相对阈值（12%），
+  // 避免密集带框刻本（如《太平御览》）的列缝被固定 1% 阈值糊成一条，导致竖排漏判。
+  let maxRow = 0, maxCol = 0;
+  for (let y = top; y <= bottom; y++) if (row[y] > maxRow) maxRow = row[y];
+  for (let x = left; x <= right; x++) if (col[x] > maxCol) maxCol = col[x];
+  const runRowTh = Math.max(rowTh, Math.floor(maxRow * 0.12));
+  const runColTh = Math.max(colTh, Math.floor(maxCol * 0.12));
+  const rowRuns = countRuns(row, top, bottom, runRowTh);
+  const colRuns = countRuns(col, left, right, runColTh);
   // 内容量校验：正文页应占页面相当比例。空白页/窄条注文/单栏目录等稀疏页的连段数不可靠，
   // 判为 null（不作数），由上层继续往后找正文页。
   const contentW = right - left + 1, contentH = bottom - top + 1;
@@ -733,6 +741,9 @@ async function applyOrientationResult(rtl, opts) {
   $('pdf-pages').classList.toggle('rtl', state.rtl);
   document.body.classList.toggle('rtl', state.rtl);
   $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
+  // 方向不同，翻页方向键不同：竖排左/下为下一页，横排右/下为下一页。
+  $('btn-prev').title = state.rtl ? '上一页（→ / ↑）' : '上一页（← / ↑）';
+  $('btn-next').title = state.rtl ? '下一页（← / ↓）' : '下一页（→ / ↓）';
   await applyTocPosition();
   if (state.tocItems) renderToc(state.tocItems);
   resetZoomState();
@@ -899,6 +910,7 @@ async function loadPdfData(path, name, epoch) {
   state.fitScale = null;
   state.scale = 1.2;
   state.extractedText = '';
+  state.extractedPage = null;
   state.extractedColumns = [];
   clearColHighlight();
   clearColCurrent();
@@ -947,6 +959,8 @@ async function loadPdfData(path, name, epoch) {
   $('btn-reading').classList.add('active');
   // 竖排按高度适应、横排按宽度适应，按钮提示随排版方向切换。
   $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
+  $('btn-prev').title = state.rtl ? '上一页（→ / ↑）' : '上一页（← / ↑）';
+  $('btn-next').title = state.rtl ? '下一页（← / ↓）' : '下一页（→ / ↓）';
 
   // 切到阅读器视图后再取尺寸：从书架打开时 reader 仍隐藏，此时 clientWidth/Height 为 0，
   // 会得到 null 的 fitScale，且竖排模式下 scrollWidth=0 导致初始滚动停在最左端（=最后一页）。
@@ -1680,8 +1694,8 @@ async function jumpToPage(n, animate) {
   await renderPageAt(clamped - 1);
   if (animate) {
     if (state.rtl) {
-      // 竖排古籍：目标页水平居中到视口。
-      slideToEl(wrap, { inline: 'center', block: 'nearest', behavior: 'auto' });
+      // 竖排古籍：目标页右对齐到视口右侧（阅读起点），避免上一页留在右侧把页码指示拉回上一页。
+      slideToEl(wrap, { inline: 'end', block: 'nearest', behavior: 'auto' });
     } else {
       // 横排：目标页垂直居中到视口。
       slideToEl(wrap, { block: 'center', behavior: 'auto' });
@@ -3047,11 +3061,6 @@ async function extractPages(withOcr) {
       const result = await invoke('ocr_image', { request: { png_data_url: png } });
       done++;
       setStatus(`正在识别页面… ${done} / ${ocrPages.length}`);
-      // 原始输出留存（GLM 为 Markdown；本地 OCR 为逐行文本），供排查 ## 泄漏。
-      if (result && result.text && result.text.trim()) {
-        ocrRawDump.push(`===== 第 ${pageIdx + 1} 页（OCR 原始输出）=====\n` + result.text);
-      }
-      // 本地 OCR 返回逐行包围盒 → 还原排版；大模型 OCR 仅有文本 → 按行拆分回退。
       if (result && result.lines && result.lines.length) {
         return ocrLinesToBlocks(result.lines, scale);
       }
@@ -3093,12 +3102,6 @@ async function extractDocumentCloud() {
       done++;
       setStatus(`云端解析页面… ${done} / ${total}`);
 
-      // 原始输出留存（未做标题清洗），供排查 ## 泄漏。
-      if (extracted && Array.isArray(extracted.paragraphs)) {
-        ocrRawDump.push(`===== 第 ${pageIdx + 1} 页（云端 extract_page 原始段落）=====\n` + extracted.paragraphs.join('\n'));
-      }
-
-      const pageItems = [];
       let pendingLevel = 0;
       for (const t of extracted.paragraphs || []) {
         const text = (t || '').trim();
@@ -3164,6 +3167,48 @@ function cloudItemsToText(items) {
   return lines.join('\n').trim();
 }
 
+// GLM 的 vertical_text 块常是「一段多列」的大块（如 5 列合成一个 bbox）。用图像投影识别出的
+// 真实单列几何切分这些大块：高亮落到单列，侧栏也按列展示（文字按各列纵向重叠长度比例分配）。
+function refineGlmColumns(glmCols, visualCols) {
+  if (!visualCols || visualCols.length < 2) return glmCols;
+  const out = [];
+  for (const c of glmCols) {
+    const parts = [];
+    for (const v of visualCols) {
+      const ox = Math.min(c.x1, v.x1) - Math.max(c.x0, v.x0);
+      if (ox <= 0) continue;
+      const vw = Math.max(1, v.x1 - v.x0);
+      if (ox < vw * 0.45 && ox < (c.x1 - c.x0) * 0.2) continue;
+      const iy0 = Math.max(c.y0, v.y0), iy1 = Math.min(c.y1, v.y1);
+      const overlapY = iy1 - iy0;
+      if (overlapY <= 0 || overlapY < (v.y1 - v.y0) * 0.12) continue;
+      parts.push({
+        x0: Math.max(c.x0, v.x0),
+        x1: Math.min(c.x1, v.x1),
+        y0: iy0,
+        y1: iy1,
+        weight: overlapY,
+      });
+    }
+    if (parts.length < 2) { out.push(c); continue; }
+    parts.sort((a, b) => b.x0 - a.x0); // 竖排从右往左
+    const chars = Array.from(c.text || '');
+    const totalW = parts.reduce((s, p) => s + p.weight, 0) || parts.length;
+    let pos = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const take = i === parts.length - 1
+        ? chars.length - pos
+        : Math.max(0, Math.round(chars.length * (p.weight / totalW)));
+      const text = chars.slice(pos, pos + take).join('').trim();
+      pos += take;
+      if (text) out.push({ x0: p.x0, x1: p.x1, y0: p.y0, y1: p.y1, text });
+    }
+  }
+  const refined = out.filter((c) => c.text);
+  return refined.length >= 2 ? refined.sort((a, b) => b.x0 - a.x0) : glmCols;
+}
+
 // 提取「当前页」文字；本地引擎下扫描页（无文本层）按 withOcr 决定是否 OCR；
 // 云端引擎（GLM / 大模型）下所有页——包括文字版 PDF——都整页转图片识别，
 // 因为文本层的公式只是数学字体碎片、字体名不可得，GLM 版面解析更可靠。
@@ -3214,7 +3259,12 @@ async function extractCurrentPage(withOcr, pageNo) {
       })
       .filter((c) => c.text)
       .sort((a, b) => b.x0 - a.x0); // 竖排从右往左阅读
-    if (columns.length >= 2) return { blocks, columns };
+    if (columns.length >= 2) {
+      // 用图像投影切出的真实单列几何细化 GLM 的大块包围盒，保证悬停高亮精确到单列。
+      let visualCols = null;
+      try { visualCols = await getPageColumns(pageNo); } catch { visualCols = null; }
+      return { blocks, columns: refineGlmColumns(columns, visualCols) };
+    }
   }
   // 本地 OCR 返回逐行包围盒 → 还原排版；大模型 / GLM OCR 返回 Markdown 文本。
   if (result && result.lines && result.lines.length) {
@@ -3223,6 +3273,33 @@ async function extractCurrentPage(withOcr, pageNo) {
   return result && result.text && result.text.trim()
     ? parseMarkdownBlocks(result.text)
     : [];
+}
+
+// 把提取结果写回状态并渲染到侧栏（原文/提取文本面板），返回 { text, columns, pageNo }。
+function applyExtractResult(pageNo, result) {
+  const columns = result && result.columns ? result.columns : [];
+  const blocks = result && result.columns ? result.blocks : result;
+  const blockText = (blocks || []).map((b) => b.text).join('\n').trim();
+  const columnText = columns.map((c) => c.text).join('\n').trim();
+  state.extractedText = blockText || columnText;
+  state.extractedPage = pageNo;
+  state.extractedColumns = columns.map((c) => ({ ...c, page: pageNo }));
+  logDiag(`[extract] render: cols=${columns.length} textLen=${state.extractedText.length}`);
+  if (columns.length) {
+    renderExtractedColumns(state.extractedColumns);
+  } else {
+    $('text-content').innerHTML =
+      state.extractedText ? renderMarkdown(state.extractedText) : '（当前页未识别到文字）';
+    $('text-content').classList.toggle('markdown', !!state.extractedText);
+  }
+  $('text-content').classList.remove('muted');
+  return { text: state.extractedText, columns, pageNo };
+}
+
+// 提取指定页（OCR/文本层）并渲染到侧栏；供「提取文字」按钮与「翻译」自动提取共用。
+async function extractPageToState(pageNo) {
+  const result = await extractCurrentPage(true, pageNo);
+  return applyExtractResult(pageNo, result);
 }
 
 async function extractText() {
@@ -3240,21 +3317,8 @@ async function extractText() {
   const pageNo = viewportCenterPage();
   setStatus(`正在提取第 ${pageNo} 页文字…`);
   try {
-    const result = await extractCurrentPage(true, pageNo);
-    const columns = result && result.columns ? result.columns : [];
-    const blocks = result && result.columns ? result.blocks : result;
-    state.extractedText = blocks.map((b) => b.text).join('\n').trim();
-    state.extractedColumns = columns.map((c) => ({ ...c, page: pageNo }));
-    logDiag(`[extract] render: cols=${columns.length} textLen=${state.extractedText.length}`);
-    if (columns.length) {
-      renderExtractedColumns(state.extractedColumns);
-    } else {
-      $('text-content').innerHTML =
-        state.extractedText ? renderMarkdown(state.extractedText) : '（当前页未识别到文字）';
-      $('text-content').classList.toggle('markdown', !!state.extractedText);
-    }
-    $('text-content').classList.remove('muted');
-    setStatus(state.extractedText ? `已提取第 ${pageNo} 页文字` : '当前页未识别到文字');
+    const extracted = await extractPageToState(pageNo);
+    setStatus(extracted.text ? `已提取第 ${pageNo} 页文字` : '当前页未识别到文字');
   } catch (err) {
     logDiag('[extract] ERROR ' + (err && err.message ? err.message : String(err)));
     setStatus('提取失败：' + err);
@@ -3266,7 +3330,7 @@ function renderExtractedColumns(columns) {
   const el = $('text-content');
   el.classList.remove('markdown');
   el.innerHTML = columns.map((c) => (
-    `<div class="extract-col" data-page="${c.page}" data-x0="${c.x0}" data-x1="${c.x1}" data-y0="${c.y0}" data-y1="${c.y1}">` +
+    `<div class="extract-col" data-page="${c.page}" data-x0="${c.x0}" data-x1="${c.x1}" data-y0="${c.y0}" data-y1="${c.y1}" title="点击定位到 PDF 对应列">` +
     `<span class="extract-col-text">${escapeHtml(c.text)}</span></div>`
   )).join('');
 }
@@ -3322,11 +3386,14 @@ function showColHighlight(pageNo, x0, x1, y0, y1) {
 
 // ===== 竖排列导航：↓/↑ 或点击在列间移动，始终高亮当前列，读竖排古籍不串行 =====
 let colCurrentEl = null;
+let colCurrentPage = 0;
 let colNavBusy = false;
 let colScrollAnim = null;
+let cursorAutoDetectToken = 0;
 
 function clearColCurrent() {
   if (colCurrentEl) { try { colCurrentEl.remove(); } catch { /* 已随页面重建移除 */ } colCurrentEl = null; }
+  colCurrentPage = 0;
 }
 
 // 在指定页（1-based）的列上绘制常亮高亮（几何为 PDF 用户坐标，y 向上）。
@@ -3334,6 +3401,7 @@ function showColCurrent(pageNo, col) {
   clearColCurrent();
   if (!state.highlightOn) return;
   colCurrentEl = createHighlightLayer('col-current', pageNo, col.x0, col.x1, col.y0, col.y1);
+  if (colCurrentEl) colCurrentPage = pageNo;
 }
 
 // 页面重建/缩放后按当前光标重新定位常亮高亮（旧元素已随重建销毁）。
@@ -3513,6 +3581,10 @@ function columnsInBand(lum, W, top, bottom) {
     const row = y * W;
     for (let x = 0; x < W; x++) colInk[x] += lum[row + x];
   }
+  // 页框/界行等贯穿整带的竖线会在 x 投影中形成 80% 以上饱和列，先清零，
+  // 否则带边框的刻本（如《左传》）会把边界线与相邻文字列粘在一起。
+  const ruleH = (bottom - top) * 0.8;
+  for (let x = 0; x < W; x++) if (colInk[x] >= ruleH) colInk[x] = 0;
   const win = 3, sm = new Float32Array(W);
   for (let x = 0; x < W; x++) {
     let s = 0, c = 0;
@@ -3599,29 +3671,35 @@ function columnsInBand(lum, W, top, bottom) {
 async function detectColumnsFromImage(pageNo) {
   const page = await state.pdfDoc.getPage(pageNo);
   const vp1 = page.getViewport({ scale: 1 });
-  // 之前 280px 太粗，顶部浅墨常漏检导致高亮高度偏小；提高到 440px 更稳。
-  const scale = 440 / vp1.width;
+  // 单页竖排版用 640px（紧排古籍如《太平御览》列宽很窄，440px 容易粘连）；
+  // 双页合拍的刻本（宽高比 > 1.05，如《左传》）整页缩放会再减半，因此放大到 ~860px。
+  const targetW = vp1.width > vp1.height * 1.05 ? 860 : 640;
+  const scale = targetW / vp1.width;
   const vp = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(vp.width));
   canvas.height = Math.max(1, Math.round(vp.height));
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvasContext: ctx, viewport: vp }).promise;
 
-  // 再统一放大（若渲染后的 canvas 因取整略有差异，按实际像素计算 widths 即可）
-  const W = canvas.width, H = canvas.height;
+  const W = canvas.width, H = canvas.height, N = W * H;
   const d = ctx.getImageData(0, 0, W, H).data;
-  const lum = new Uint8Array(W * H);
+  // 固定亮度阈值在泛黄/偏暗的扫描本（如《左传》）上会把整页纸底都判成墨迹；
+  // 先用 Otsu 自适应阈值，再把灰度图就地转成 0/1 墨迹图复用。
+  const lum = new Uint8Array(N);
+  for (let i = 0, p = 0; i < N; i++, p += 4) {
+    lum[i] = (d[p] * 299 + d[p + 1] * 587 + d[p + 2] * 114) / 1000 | 0;
+  }
+  const th = otsuThreshold(lum);
   const rowInk = new Float32Array(H);
   for (let y = 0; y < H; y++) {
     const row = y * W;
     for (let x = 0; x < W; x++) {
-      const i = (row + x) * 4;
-      const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      const ink = l < 210 ? 1 : 0;
-      lum[row + x] = ink;
+      const i = row + x;
+      const ink = lum[i] < th ? 1 : 0;
+      lum[i] = ink;
       rowInk[y] += ink;
     }
   }
@@ -3652,6 +3730,9 @@ async function detectColumnsFromImage(pageNo) {
       // 过滤插图/装饰线产生的巨型伪列，以及过窄/过短的碎列。
       if (wPt < vp1.width * 0.012 || wPt > vp1.width * 0.12) continue;
       if (hPt < vp1.height * 0.2) continue;
+      // 扫描黑边/书脊阴影常被投影误判成最左/最右的「伪列」：过滤中心紧贴页面边缘的窄列。
+      const centerX = (x0 + x1) / 2;
+      if (centerX < vp1.width * 0.03 || centerX > vp1.width * 0.97) continue;
       // 书名/页码同列但中间大段空白（内部空白占比过高）→ 不是正文列。
       if ((c.internalGapRatio || 0) > 0.22) continue;
       cols.push({ x0, x1, y0, y1 });
@@ -3688,12 +3769,16 @@ async function colNavigate(delta) {
   }
 }
 
-// 打开竖排书后自动识别当前页列并高亮（不滚动，保持整页视图）。
+// 打开竖排书 / 翻页后自动识别当前页列并高亮（不滚动，保持整页视图）。
 // 若上次曾在此页高亮过某列，恢复到那一列（跨会话记忆高亮位置）。
-async function colAutoDetect() {
+async function colAutoDetect(pageNoOverride) {
   if (!state.rtl || !state.pdfDoc) return;
-  const page = rtlCurrentPage() || 1;
+  const page = pageNoOverride || rtlCurrentPage() || 1;
+  const token = ++cursorAutoDetectToken;
+  const docRef = state.pdfDoc;
+  if (colCurrentPage && colCurrentPage !== page) clearColCurrent();
   const cols = await getPageColumns(page);
+  if (token !== cursorAutoDetectToken || state.pdfDoc !== docRef || !state.rtl) return;
   if (cols && cols.length) {
     const saved = readCursor('col');
     const useSaved = saved && saved.page === page;
@@ -3701,14 +3786,21 @@ async function colAutoDetect() {
     state.colCursor = { page, index };
     saveCursor('col', page, index);
     showColCurrent(page, cols[index]);
+  } else if (state.colCursor && state.colCursor.page !== page) {
+    state.colCursor = null;
+    clearColCurrent();
   }
 }
 
-// 打开横排书后恢复上次高亮的行（跨会话记忆；文本层无法聚行时自然无高亮）。
-async function lineAutoDetect() {
+// 打开横排书 / 翻页后恢复上次高亮的行（跨会话记忆；文本层无法聚行时自然无高亮）。
+async function lineAutoDetect(pageNoOverride) {
   if (state.rtl || !state.pdfDoc) return;
-  const page = state.pageNum || 1;
+  const page = pageNoOverride || state.pageNum || 1;
+  const token = ++cursorAutoDetectToken;
+  const docRef = state.pdfDoc;
+  if (lineCurrentPage && lineCurrentPage !== page) clearLineCurrent();
   const lines = await getPageLines(page);
+  if (token !== cursorAutoDetectToken || state.pdfDoc !== docRef || state.rtl) return;
   if (lines && lines.length) {
     const saved = readCursor('line');
     const useSaved = saved && saved.page === page;
@@ -3716,17 +3808,40 @@ async function lineAutoDetect() {
     state.lineCursor = { page, index };
     saveCursor('line', page, index);
     showLineCurrent(page, lines[index]);
+  } else if (state.lineCursor && state.lineCursor.page !== page) {
+    state.lineCursor = null;
+    clearLineCurrent();
   }
+}
+
+// 滚动/翻页动画停止后，若当前页变化则自动识别并更新常亮列/行高亮（防抖，避免滚动中疯狂识别）。
+let cursorSyncTimer = null;
+function scheduleCursorSync() {
+  if (cursorSyncTimer) clearTimeout(cursorSyncTimer);
+  cursorSyncTimer = setTimeout(() => {
+    cursorSyncTimer = null;
+    if (!state.pdfDoc || !state.highlightOn) return;
+    if (scrollActive || state.zooming) { scheduleCursorSync(); return; }
+    if (state.rtl) {
+      const page = rtlCurrentPage() || 1;
+      if (!state.colCursor || state.colCursor.page !== page) colAutoDetect(page);
+    } else {
+      const page = state.pageNum || 1;
+      if (!state.lineCursor || state.lineCursor.page !== page) lineAutoDetect(page);
+    }
+  }, 220);
 }
 
 // ===== 横排行导航：↓/↑ 逐行移动，高亮当前行并翻译该行 =====
 let lineCurrentEl = null;
+let lineCurrentPage = 0;
 let lineNavBusy = false;
 let lineTranslateTimer = null;
 let lineNoKeyHint = false;
 
 function clearLineCurrent() {
   if (lineCurrentEl) { try { lineCurrentEl.remove(); } catch { /* 已随页面重建移除 */ } lineCurrentEl = null; }
+  lineCurrentPage = 0;
 }
 
 // 在指定页（1-based）上高亮一行（几何为 PDF 用户坐标，y 向上）。
@@ -3734,6 +3849,7 @@ function showLineCurrent(pageNo, line) {
   clearLineCurrent();
   if (!state.highlightOn) return;
   lineCurrentEl = createHighlightLayer('line-current', pageNo, line.x0, line.x1, line.y0, line.y1);
+  if (lineCurrentEl) lineCurrentPage = pageNo;
 }
 
 // 页面重建/缩放后按当前光标重新定位当前行高亮。
@@ -3988,48 +4104,8 @@ async function exportText() {
   }
 }
 
-// 导出 Word 期间累积的「OCR 原始输出」（未做标题清洗），导出结束后写入 ocr_raw.txt，
-// 便于定位 ## 标题泄漏的确切格式。
-let ocrRawDump = [];
-
-// 导出为带大纲级别的 .docx（标题层级由前端字号启发式判定，与原文一致）。
-// 当 OCR 方式为「大模型 / GLM」时走云端版面解析：公式/页眉页脚去除、表格还原、
-// 插图以图片插入 Word。
-async function exportWord() {
-  if (!state.pdfDoc) return;
-  if (!requirePro()) return;
-  const btn = $('btn-export-word');
-  btn.disabled = true;
-  ocrRawDump = [];
-  try {
-    const paragraphs = await collectExportParagraphs();
-    if (!paragraphs.length) { setStatus('未提取到任何文字'); return; }
-    const name = (state.name || '文档').replace(/\.pdf$/i, '') + '.docx';
-    setStatus('正在生成 Word 文档…');
-    const saved = await invoke('export_docx', {
-      request: { paragraphs, suggested_name: name },
-    });
-    setStatus(`已导出：${saved}`);
-    // 把 OCR 原始输出（未清洗）整体写入 ocr_raw.txt，便于排查 ## 标题泄漏。
-    if (ocrRawDump.length) {
-      try {
-        const rawPath = await invoke('save_ocr_raw', { text: ocrRawDump.join('\n\n') });
-        logDiag('OCR 原始输出已存：' + rawPath);
-        setStatus(`已导出：${saved}；OCR 原文：${rawPath}`);
-      } catch { /* 原始输出留存失败不阻塞导出 */ }
-    }
-  } catch (err) {
-    setStatus('导出失败：' + err);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-// 导出一份「完全翻译」的 Word：先把全文段落翻译成目标语言（公式用占位符保护、不翻译，
-// 标题层级 / 表格 / 图片 / 字号等结构原样保留），再走与 exportWord 完全相同的 OMML 注入
-// 流程，因此格式与导出的原文一致。
 // 用 pdfomml 把原始 PDF 直接转成「翻译版」.docx：正文翻译成目标语言，公式/插图保留，
-// 公式格式与「导出 Word（原生）」一致（omml/mathtype，由「设置 → 原生 Word」决定）。
+// 公式格式与「导出 Word（原生）」一致（由设置里的公式格式决定）。
 async function exportWordTranslatedNative(pages) {
   if (!state.pdfDoc) return;
   if (!requirePro()) return;
@@ -4079,8 +4155,8 @@ function pageRangeSuffix(pages) {
   return trimmed + '页';
 }
 
-// 与 exportWord（前端提取 + 重建）不同，这里整份 PDF 交给 pdfomml 处理，引擎在
-// 「设置 → OCR 模型」里选：本地（公式留图）/ 大模型 VLM / GLM-OCR。`pages` 为 null 时导出全部。
+// 整份 PDF 交给 pdfomml 处理，引擎在「设置 → OCR 模型」里选：
+// 本地（公式留图）/ 大模型 VLM / GLM-OCR。`pages` 为 null 时导出全部。
 async function exportWordNative(pages) {
   if (!state.pdfDoc) return;
   if (!requirePro()) return;
@@ -4136,21 +4212,6 @@ function submitExportNativeRange() {
   }
   closeExportNativeRange();
   run(compressPageRange(pages));
-}
-
-// 提取导出用的结构化段落（云端解析，失败回退本地提取），与 exportWord / exportWordTranslated 共用。
-async function collectExportParagraphs() {
-  const cfg = await invoke('get_config');
-  const useCloud = cfg.ocr.mode === 'llm';
-  if (useCloud) {
-    try {
-      return await extractDocumentCloud();
-    } catch (err) {
-      setStatus(`云端解析失败（${err}），已回退本地提取`);
-      return await extractDocument(true);
-    }
-  }
-  return await extractDocument(true);
 }
 
 function getSelectedText() {
@@ -4530,8 +4591,27 @@ async function translate() {
     showNoKeyDialog('请先在「设置」里填写翻译 API Key，再开始翻译');
     return;
   }
-  const text = getSelectedText() || state.extractedText;
-  if (!text) { setStatus('请先打开 PDF、提取文字，或选中一段文字'); return; }
+  let text = getSelectedText();
+  if (!text) {
+    if (!state.pdfDoc) { setStatus('请先打开 PDF，或选中一段文字'); return; }
+    const pageNo = viewportCenterPage();
+    // 直接点「翻译」时不再提示先提取：若当前页还没提取过，自动提取文字后再翻译。
+    if (!state.extractedText || state.extractedPage !== pageNo) {
+      showSidebar();
+      setStatus(`正在提取第 ${pageNo} 页文字…`);
+      try {
+        const extracted = await extractPageToState(pageNo);
+        text = extracted.text;
+      } catch (err) {
+        logDiag('[extract] ERROR ' + (err && err.message ? err.message : String(err)));
+        setStatus('提取失败：' + err);
+        return;
+      }
+      if (!text) { setStatus('当前页未识别到文字，无法翻译'); return; }
+    } else {
+      text = state.extractedText;
+    }
+  }
   showSidebar();
   setStatus('模型思考中…');
   $('translation').classList.add('markdown');
@@ -4669,11 +4749,6 @@ async function openSettings() {
   $('cfg-glm-key').value = glmKey;
   updateEngineVisibility();
   await refreshLicenseStatus(); // 刷新 Pro 状态显示
-  // 关于页群二维码每次打开默认收起，仅点击「加群交流」时展开。
-  const groupGrid = $('group-qr-grid');
-  if (groupGrid) groupGrid.classList.add('hidden');
-  const joinBtn = $('btn-join-group');
-  if (joinBtn) { const jbSpan = joinBtn.querySelector('span'); if (jbSpan) jbSpan.textContent = '加群交流'; }
   const perfCb = $('cfg-perf-mode');
   if (perfCb) perfCb.checked = perfMode;
   switchSettingsTab('model'); // 每次打开回到「模型配置」
@@ -5438,7 +5513,7 @@ function bindEvents() {
   $('btn-extract').addEventListener('click', extractText);
   $('btn-extract-pages').addEventListener('click', openExtractPages);
   $('btn-export').addEventListener('click', exportText);
-  // 「导出 Word」按钮现直接走原生导出（pdfomml）；旧的 exportWord（前端提取重建）暂时屏蔽，函数保留。
+  // 「导出 Word」按钮走原生导出（pdfomml）。
   $('btn-export-word').addEventListener('click', () => openExportRange('native'));
   $('btn-export-word-tr').addEventListener('click', () => openExportRange('translated'));
   $('export-native-range-form').addEventListener('submit', (e) => { e.preventDefault(); submitExportNativeRange(); });
@@ -5491,19 +5566,84 @@ function bindEvents() {
     );
   });
   $('text-content').addEventListener('mouseleave', clearColHighlight);
-  // 竖排列导航：↓ 下一列、↑ 上一列（阅读顺序从右往左）。
-  window.addEventListener('keydown', (e) => {
+  // 点击「提取文本」里的某一列：定位并滚动到 PDF 对应列（悬停已高亮）。
+  $('text-content').addEventListener('click', (e) => {
+    const col = e.target && e.target.closest ? e.target.closest('.extract-col') : null;
+    if (!col || !state.pdfDoc) return;
+    const page = Number(col.dataset.page);
+    const geom = {
+      x0: Number(col.dataset.x0), x1: Number(col.dataset.x1),
+      y0: Number(col.dataset.y0), y1: Number(col.dataset.y1),
+    };
+    if (!(page >= 1) || ![geom.x0, geom.x1, geom.y0, geom.y1].every(Number.isFinite)) return;
+    if (viewportCenterPage() === page) {
+      colScrollTo(page, geom);
+    } else {
+      jumpToPage(page, true).then(() => colScrollTo(page, geom));
+    }
+  });
+
+  // 键盘翻页：所有方向开口的翻页键统一由这里队列化，避免快速连按导致异步跳页乱序。
+  let keyNavBusy = false, keyNavQueued = false, keyNavTarget = 1;
+  async function flushKeyNav() {
+    if (keyNavBusy || !keyNavQueued || !state.pdfDoc) return;
+    keyNavBusy = true;
+    try {
+      while (keyNavQueued && state.pdfDoc) {
+        keyNavQueued = false;
+        const target = Math.max(1, Math.min(state.pdfDoc.numPages, keyNavTarget));
+        keyNavTarget = target;
+        if (target !== state.pageNum) await jumpToPage(target, true);
+      }
+    } finally {
+      keyNavBusy = false;
+    }
+  }
+  function keyFlipPage(delta) {
     if (!state.pdfDoc) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const n = state.pdfDoc.numPages;
+    const base = (keyNavBusy || keyNavQueued) ? keyNavTarget : (state.pageNum || 1);
+    keyNavTarget = Math.max(1, Math.min(n, base + delta));
+    keyNavQueued = true;
+    flushKeyNav();
+  }
+  function keySetPage(target) {
+    if (!state.pdfDoc) return;
+    keyNavTarget = Math.max(1, Math.min(state.pdfDoc.numPages, target));
+    keyNavQueued = true;
+    flushKeyNav();
+  }
+  window.addEventListener('keydown', (e) => {
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (state.rtl) colNavigate(1); else lineNavigate(1);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (state.rtl) colNavigate(-1); else lineNavigate(-1);
+    if (!state.pdfDoc || document.body.classList.contains('shelf-mode')) return;
+    if (document.querySelector('dialog[open]')) return;
+    // Ctrl/Cmd + = / - / 0：缩放与适应（与工具栏按钮同一套锚点逻辑）。
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = e.key;
+      if (k === '=' || k === '+') { e.preventDefault(); zoom(1.25); }
+      else if (k === '-' || k === '_') { e.preventDefault(); zoom(1 / 1.25); }
+      else if (k === '0') { e.preventDefault(); fitWidth(); }
+      return;
     }
+    if (e.altKey) return;
+    // Shift + ↑/↓ 保留列/行导航（竖排按列、横排按行；旧版直接用 ↑/↓）。
+    if (e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      const d = e.key === 'ArrowDown' ? 1 : -1;
+      if (state.rtl) colNavigate(d); else lineNavigate(d);
+      return;
+    }
+    let delta = 0;
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') delta = 1;
+    else if (e.key === 'ArrowUp' || e.key === 'PageUp') delta = -1;
+    else if (e.key === 'ArrowLeft') delta = state.rtl ? 1 : -1;
+    else if (e.key === 'ArrowRight') delta = state.rtl ? -1 : 1;
+    else if (e.key === 'Home') { e.preventDefault(); keySetPage(1); return; }
+    else if (e.key === 'End') { e.preventDefault(); keySetPage(state.pdfDoc.numPages); return; }
+    if (!delta) return;
+    e.preventDefault();
+    keyFlipPage(delta);
   });
   // 点击 PDF 画布：命中某列/行则设为当前列/行（不滚动，保持视野）。
   // 列/行尚未识别时先异步识别再命中，保证首次点击也能跳转高亮。
@@ -5566,13 +5706,6 @@ function bindEvents() {
     await activateLicense(code);
   });
   $('btn-manual').addEventListener('click', openManual);
-  // 关于页「加群交流」：点击展开 / 收起微信群与 QQ 群二维码。
-  $('btn-join-group').addEventListener('click', () => {
-    const grid = $('group-qr-grid');
-    const span = $('btn-join-group').querySelector('span');
-    const hidden = grid.classList.toggle('hidden');
-    if (span) span.textContent = hidden ? '加群交流' : '收起二维码';
-  });
 
   // Ctrl + 滚轮缩放（passive: false 才能 preventDefault 阻止页面滚动）。
   // 用 rAF 把快速连续滚动合并成一次缩放，并记录鼠标位置以便缩放时跟随鼠标。
@@ -5669,6 +5802,7 @@ function bindEvents() {
     requestAnimationFrame(() => {
       scrollScheduled = false;
       updatePageIndicator();
+      scheduleCursorSync();
     });
   });
 
