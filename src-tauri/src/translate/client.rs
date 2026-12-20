@@ -831,8 +831,7 @@ struct GlmLayoutBlock {
     native_label: String,
 }
 
-/// GLM-OCR 识别出的一列竖排文字：`bbox_2d` 为 [x0, y0, x1, y1]，
-/// **0~1000 归一化坐标**（相对发送给 GLM 的图片宽高，前端映射回页面坐标）。
+/// GLM-OCR 识别出的一列竖排文字：`bbox_2d` 为 [x0, y0, x1, y1]，像素坐标（相对发送给 GLM 的图片）。
 pub struct GlmColumn {
     pub text: String,
     pub x0: f32,

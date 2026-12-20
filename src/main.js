@@ -3191,27 +3191,20 @@ async function extractCurrentPage(withOcr, pageNo) {
     const vp1 = page.getViewport({ scale: 1 });
     const columns = result.columns
       .map((c) => {
-        // GLM-OCR 的 bbox_2d 是相对整页图片的 0~1000 归一化坐标（并非像素坐标）：
-        // 先按 0~1000 映射回页面 pt 尺寸，再加少量视觉余量。
-        const nx0 = (c.x / 1000) * vp1.width;
-        const nx1 = ((c.x + c.w) / 1000) * vp1.width;
-        const nyTop = (c.y / 1000) * vp1.height;
-        const nyBot = ((c.y + c.h) / 1000) * vp1.height;
-        const bw = Math.max(0.5, nx1 - nx0);
-        const bh = Math.max(0.5, nyBot - nyTop);
-        // 左右只留很窄的余量；上下略多留，覆盖首尾字形。
-        const padX = Math.min(bw * 0.25, Math.max(0.5, bw * 0.03));
-        const padY = Math.min(bh * 0.15, Math.max(1, bw * 0.12, bh * 0.008));
-        const x0 = Math.max(0, nx0 - padX);
-        const x1 = Math.min(vp1.width, nx1 + padX);
-        const topPix = Math.max(0, nyTop - padY);
-        const botPix = Math.min(vp1.height, nyBot + padY);
+        // GLM-OCR 的 bbox_2d 是相对发送图片的像素坐标（实测 893×1459 图上 y 可达 1348），
+        // 用渲染倍率 scale 换算回页面 pt，再留少量视觉余量。
+        const padX = Math.max(1, c.w * 0.02);
+        const padY = Math.max(3, c.w * 0.18, c.h * 0.015);
+        const px0 = Math.max(0, c.x - padX);
+        const px1 = Math.min(vp1.width * scale, c.x + c.w + padX);
+        const pyTop = Math.max(0, c.y - padY);
+        const pyBot = Math.min(vp1.height * scale, c.y + c.h + padY);
         return {
-          x0,
-          x1,
-          // 屏幕坐标（y 向下）→ PDF 用户坐标（pt、y 向上）
-          y1: vp1.height - topPix,
-          y0: vp1.height - botPix,
+          // 像素坐标（左上原点、y 向下）→ PDF 用户坐标（pt、y 向上）
+          x0: px0 / scale,
+          x1: px1 / scale,
+          y1: vp1.height - pyTop / scale,
+          y0: vp1.height - pyBot / scale,
           text: (c.text || '').trim(),
         };
       })
@@ -3564,14 +3557,25 @@ function columnsInBand(lum, W, top, bottom) {
   for (const c of cols) {
     let y0 = -1, y1 = -1;
     let totalInk = 0;
+    let lastInkY = -1, maxGap = 0;
     for (let y = top; y < bottom; y++) {
       const row = y * W;
       let ink = 0;
       for (let x = c.x0; x <= c.x1; x++) ink += lum[row + x];
-      if (ink > 0) { if (y0 < 0) y0 = y; y1 = y; totalInk += ink; }
+      if (ink > 0) {
+        if (y0 < 0) y0 = y;
+        if (lastInkY >= 0 && y - lastInkY - 1 > maxGap) maxGap = y - lastInkY - 1;
+        lastInkY = y;
+        y1 = y;
+        totalInk += ink;
+      }
     }
-    c.y0 = y0 >= 0 ? y0 : top;
-    c.y1 = y1 >= 0 ? y1 : bottom;
+    // 记录内部最大空白占比：书名/页码等位于同一列但中间大段空白的边缘栏，不应算作正文列。
+    const rawH = y1 > y0 ? (y1 - y0) : 1;
+    c.internalGapRatio = maxGap / rawH;
+    const padPx = Math.max(2, Math.round((c.x1 - c.x0) * 0.35));
+    c.y0 = Math.max(0, (y0 >= 0 ? y0 : top) - padPx);
+    c.y1 = Math.min(H, (y1 >= 0 ? y1 : bottom) + padPx);
     c.ink = totalInk;
   }
 
@@ -3587,7 +3591,8 @@ function columnsInBand(lum, W, top, bottom) {
 async function detectColumnsFromImage(pageNo) {
   const page = await state.pdfDoc.getPage(pageNo);
   const vp1 = page.getViewport({ scale: 1 });
-  const scale = 280 / vp1.width;
+  // 之前 280px 太粗，顶部浅墨常漏检导致高亮高度偏小；提高到 440px 更稳。
+  const scale = 440 / vp1.width;
   const vp = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(vp.width));
@@ -3597,6 +3602,7 @@ async function detectColumnsFromImage(pageNo) {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvasContext: ctx, viewport: vp }).promise;
 
+  // 再统一放大（若渲染后的 canvas 因取整略有差异，按实际像素计算 widths 即可）
   const W = canvas.width, H = canvas.height;
   const d = ctx.getImageData(0, 0, W, H).data;
   const lum = new Uint8Array(W * H);
@@ -3606,14 +3612,14 @@ async function detectColumnsFromImage(pageNo) {
     for (let x = 0; x < W; x++) {
       const i = (row + x) * 4;
       const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      const ink = l < 200 ? 1 : 0;
+      const ink = l < 210 ? 1 : 0;
       lum[row + x] = ink;
       rowInk[y] += ink;
     }
   }
 
-  // 上下分栏（正文/校勘记），并把每带夹到内容区（排除页眉页脚 6%）。
-  const crop = Math.round(H * HEADER_FOOTER_MARGIN);
+  // 上下分栏（正文/校勘记），并把每带夹到内容区（排除最外侧少量页眉页脚）。
+  const crop = Math.round(H * 0.04);
   let bands = detectTextBands(rowInk, H);
   if (!bands.length) return [];
   if (bands.length === 1) {
@@ -3630,15 +3636,21 @@ async function detectColumnsFromImage(pageNo) {
   for (const band of bands) {
     const bandCols = columnsInBand(lum, W, band.top, band.bottom);
     for (const c of bandCols) {
-      cols.push({
-        x0: c.x0 / scale,
-        x1: c.x1 / scale,
-        y1: vp1.height - c.y0 / scale,
-        y0: vp1.height - c.y1 / scale,
-      });
+      const x0 = c.x0 / scale;
+      const x1 = c.x1 / scale;
+      const y1 = vp1.height - c.y0 / scale;
+      const y0 = vp1.height - c.y1 / scale;
+      const wPt = x1 - x0, hPt = y1 - y0;
+      // 过滤插图/装饰线产生的巨型伪列，以及过窄/过短的碎列。
+      if (wPt < vp1.width * 0.012 || wPt > vp1.width * 0.12) continue;
+      if (hPt < vp1.height * 0.2) continue;
+      // 书名/页码同列但中间大段空白（内部空白占比过高）→ 不是正文列。
+      if ((c.internalGapRatio || 0) > 0.22) continue;
+      cols.push({ x0, x1, y0, y1 });
     }
   }
-  return cols;
+  // 至少识别出 2 列才当作可导航的竖排正文；插图页等识别不到正文列，返回空。
+  return cols.length >= 2 ? cols : [];
 }
 
 // 按阅读顺序移动到下一列（delta=+1）或上一列（delta=-1），跨页自动接续、跳过无列页。
