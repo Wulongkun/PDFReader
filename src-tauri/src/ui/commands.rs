@@ -81,6 +81,16 @@ fn open_pdf_impl(app: &tauri::AppHandle, path: &str, name: &str) -> OpenedPdf {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     append_log(&format!("打开 PDF：{name}（{path}，{size} 字节）"));
 
+    // 超大 PDF（如 1GB+ 扫描古籍）跳过后台整本规范化：读入/解析/重写整本会占用数 GB 内存，
+    // 在低配机上可能直接把进程撑崩；只对中小文件做 1-bit 反转位图修复。
+    const NORMALIZE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+    if size > NORMALIZE_MAX_BYTES {
+        return OpenedPdf {
+            path: path.to_string(),
+            name: name.to_string(),
+        };
+    }
+
     // 修复扫描版 PDF 的 1-bit /Decode [1 0] 图像被渲染成黑色的问题，放到后台执行：
     // 解压/展开/重压缩整页位图属于 CPU 密集操作，不阻塞打开；延迟一小段时间错开首屏
     // 文件读取与页面渲染，规范化结果写入临时文件后通知前端用二进制接口读取（避免超大

@@ -794,6 +794,8 @@ function saveLastPageDebounced() {
 // 新文件期间短暂闪现（「打开新书时旧书一闪而过」）。
 function clearDocumentView() {
   renderPending.clear();
+  clearTimeout(fitRenderTimer);
+  fitRenderTimer = null;
   if (pageObserver) { try { pageObserver.disconnect(); } catch { /* ignore */ } }
   const container = $('pdf-pages');
   if (container) container.innerHTML = '';
@@ -840,7 +842,10 @@ function openManual() {
   invoke('open_external', { url: MANUAL_URL }).catch((err) => setStatus('打开用户手册失败：' + err));
 }
 
-// 加载并渲染一份 PDF：二进制读取 → PDF.js 解析 → 方向检测 → 重建页面。
+// 大文件阈值：超过后改用 PDF.js 区间读取（按需从磁盘取字节），避免整本读进 IPC/内存把 WebView2 撑爆。
+const LARGE_PDF_MEMORY_LIMIT = 128 * 1024 * 1024;
+
+// 加载并渲染一份 PDF：小文件整本二进制读取；大文件走区间传输按需读取。
 // 由 openPdf（对话框）与 openBook（书架点击）共用。
 async function loadPdfDocument(path, name) {
   const epoch = ++state._openEpoch;
@@ -849,16 +854,31 @@ async function loadPdfDocument(path, name) {
   // 立即切到阅读器并提示，避免停留在书架等待读取/解析（大文件打开时界面看似卡住）。
   showViewer();
   setStatus('正在打开…');
-  // 二进制读取（ArrayBuffer），避免 base64 往返——大扫描件打开更快。
-  const bytes = await invoke('read_pdf', { path });
-  if (epoch !== state._openEpoch) return; // 期间又打开了别的文件，丢弃过期结果
-  await loadPdfData(new Uint8Array(bytes), path, name, epoch);
+  await loadPdfData(path, name, epoch);
 }
 
-// 用已就绪的字节加载并渲染 PDF（openPdf / 书架共用）。
-async function loadPdfData(data, path, name, epoch) {
+// 用路径加载并渲染 PDF（openPdf / 书架共用）。
+async function loadPdfData(path, name, epoch) {
   clearDocumentView(); // 兜底清空旧画面（loadPdfDocument 已清过，幂等）
-  const doc = await pdfjsLib.getDocument({ data }).promise;
+  let doc;
+  const size = await invoke('pdf_file_size', { path });
+  if (epoch && epoch !== state._openEpoch) return;
+  if (!(size > 5)) throw new Error('不是有效的 PDF 文件');
+  if (size > LARGE_PDF_MEMORY_LIMIT) {
+    // 超大字扫描件（如 1GB+ 古籍）：只读文件头校验 PDF 魔数，其余字节按页面按需拉取。
+    const head = new Uint8Array(await invoke('read_pdf_range', { path, begin: 0, end: 5 }));
+    if (epoch && epoch !== state._openEpoch) return;
+    if (head.length < 5 || head[0] !== 0x25 || head[1] !== 0x50 || head[2] !== 0x44 || head[3] !== 0x46 || head[4] !== 0x2d) {
+      throw new Error('不是有效的 PDF 文件（缺少 %PDF- 文件头）');
+    }
+    const transport = new TauriRangeTransport(path, size);
+    doc = await pdfjsLib.getDocument({ range: transport, disableAutoFetch: true, disableStream: true }).promise;
+  } else {
+    // 常规大小：二进制读取（ArrayBuffer），避免 base64 往返。
+    const bytes = await invoke('read_pdf', { path });
+    if (epoch && epoch !== state._openEpoch) return;
+    doc = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
+  }
   if (epoch && epoch !== state._openEpoch) {
     try { Promise.resolve(doc.destroy()).catch(() => {}); } catch { /* ignore */ }
     return;
@@ -997,6 +1017,7 @@ function renderScale(cssW, cssH) {
 let scrollActive = false;
 let scrollSettleTimer = null;
 let hdRefreshTimer = null;
+let fitRenderTimer = null;
 
 function markScrollActivity() {
   if (!scrollActive) scrollActive = true;
@@ -1157,6 +1178,7 @@ async function renderPageCanvas(i) {
   try {
     const canvas = wrap.querySelector('canvas');
     const page = await state.pdfDoc.getPage(i + 1);
+    wrap._page = page; // 记录页面代理，离开视野时 cleanup 释放 PDF.js 页级缓存
     if (wrap._renderToken !== token) return; // 页面已离开视野/被清理，放弃本次渲染
     const scale = currentScale();
     const viewport = page.getViewport({ scale });
@@ -1287,6 +1309,12 @@ function clearPage(i) {
     // 1×1 透明位图缩放后仍透出白色背景，且立即释放整页像素内存。
     canvas.width = 1;
     canvas.height = 1;
+  }
+  // 释放 PDF.js 页级缓存（操作符列表/图像缓存），大文档连续滚动时内存不会持续增长。
+  const pageProxy = wrap._page;
+  wrap._page = null;
+  if (pageProxy && typeof pageProxy.cleanup === 'function') {
+    try { pageProxy.cleanup(); } catch { /* ignore */ }
   }
   delete wrap.dataset.rendered;
   delete wrap.dataset.dpr;
@@ -2058,6 +2086,28 @@ async function fitWidth() {
   logDiag(`[fitWidth] center=${centerIdx + 1} clientWidth=${viewer.clientWidth} clientHeight=${viewer.clientHeight} vp1=${vp1.width.toFixed(1)}x${vp1.height.toFixed(1)} rtl=${state.rtl} fitScale=${fs} scale=${state.scale}`);
   if (fs == null) return; // viewer 尚未布局完成，跳过本次重排，避免页面缩成一条
   state.fitScale = fs;
+  // 优先原地缩放现有页面（保留旧位图占位、不重建 DOM）：窗口拖动缩放时更流畅，大文档不再卡顿。
+  if (state.pageEls.length === state.pdfDoc.numPages && state.pageEls.length > 0) {
+    rescalePages(fs);
+    $('zoom-info').textContent = Math.round(fs * 100) + '%';
+    const wrap = state.pageEls[centerIdx];
+    if (wrap) {
+      if (state.rtl) wrap.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'auto' });
+      else wrap.scrollIntoView({ block: 'center', behavior: 'auto' });
+    }
+    syncRtlMinHeight();
+    refreshColCurrent();
+    refreshLineCurrent();
+    updatePageIndicator();
+    // 窗口拖动缩放会连续触发 fitWidth：等停稳后再重绘可见页，避免反复重渲染卡顿。
+    clearTimeout(fitRenderTimer);
+    fitRenderTimer = setTimeout(() => {
+      fitRenderTimer = null;
+      if (!state.pdfDoc) return;
+      for (const i of visiblePageIndices()) enqueuePageRender(i);
+    }, 120);
+    return;
+  }
   await rebuildPages();
   // 让中心页保持居中（它才是本次适应的参照页）。
   const wrap = state.pageEls[centerIdx];
