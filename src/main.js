@@ -796,6 +796,7 @@ function clearDocumentView() {
   renderPending.clear();
   clearTimeout(fitRenderTimer);
   fitRenderTimer = null;
+  viewportHydrateToken++;
   if (pageObserver) { try { pageObserver.disconnect(); } catch { /* ignore */ } }
   const container = $('pdf-pages');
   if (container) container.innerHTML = '';
@@ -1018,6 +1019,7 @@ let scrollActive = false;
 let scrollSettleTimer = null;
 let hdRefreshTimer = null;
 let fitRenderTimer = null;
+let viewportHydrateToken = 0;
 
 function markScrollActivity() {
   if (!scrollActive) scrollActive = true;
@@ -1137,10 +1139,11 @@ async function rebuildPages(preRendered) {
 
     const canvas = document.createElement('canvas');
     // 懒分配：占位阶段用 1×1 位图，仅设置 CSS 尺寸（不分配整页像素内存）。
+    // CSS 尺寸与渲染阶段同样取整，避免首次渲染时出现 ≤1px 的尺寸差异触发无谓重排。
     canvas.width = 1;
     canvas.height = 1;
-    canvas.style.width = w + 'px';
-    canvas.style.height = h + 'px';
+    canvas.style.width = Math.floor(w) + 'px';
+    canvas.style.height = Math.floor(h) + 'px';
 
     // 已预渲染的页面直接填入清晰位图（提交缩放时无缝切换，避免闪白）。
     const bitmap = pre.get(i);
@@ -1164,6 +1167,131 @@ async function rebuildPages(preRendered) {
   syncRtlMinHeight();
   refreshColCurrent();
   refreshLineCurrent();
+  // 后台补全各页真实尺寸（优先当前页附近），修正占位尺寸差异，滚动不再跳动。
+  scheduleViewportHydration(state.pdfDoc);
+}
+
+function isPageVisible(i) {
+  const wrap = state.pageEls && state.pageEls[i];
+  if (!wrap) return false;
+  const r = wrap.getBoundingClientRect();
+  const v = $('viewer').getBoundingClientRect();
+  return state.rtl
+    ? (r.right >= v.left && r.left <= v.right)
+    : (r.bottom >= v.top && r.top <= v.bottom);
+}
+
+// 后台补全真实视口尺寸时修正页面占位大小（保持滚动锚点）；异形页若已渲染则按新尺寸重绘。
+function patchPageViewport(i, vp1) {
+  const wrap = state.pageEls && state.pageEls[i];
+  if (!wrap) return;
+  const scale = currentScale();
+  const canvas = wrap.querySelector('canvas');
+  if (!canvas) return;
+  const visible = isPageVisible(i);
+  const hadBitmap = wrap.dataset.rendered === '1' || wrap.dataset.rendering === '1';
+  setCanvasCssSize(canvas, vp1.width * scale, vp1.height * scale);
+  if (hadBitmap) {
+    clearPage(i);
+    if (visible) enqueuePageRender(i);
+  }
+}
+
+// 后台逐页补全真实尺寸：顺序从当前页向两侧扩散；与滚动/渲染抢资源时让路。
+// 只通过 getPage 取 viewport（不渲染页面），大文档也不会把 worker 堵死。
+async function hydrateViewports(doc, token) {
+  if (!doc) return;
+  const n = doc.numPages;
+  const cur = Math.max(0, Math.min(n - 1, (state.pageNum || 1) - 1));
+  const pending = [];
+  for (let i = 0; i < n; i++) if (!state.vp1Fetched.has(i)) pending.push(i);
+  pending.sort((a, b) => Math.abs(a - cur) - Math.abs(b - cur));
+  let processed = 0;
+  for (const i of pending) {
+    if (token !== viewportHydrateToken || state.pdfDoc !== doc) return;
+    if (state.vp1Fetched.has(i)) continue;
+    // 正在滚动/渲染可见页时先让位，避免后台解析影响阅读流畅度。
+    let waited = 0;
+    while (token === viewportHydrateToken && state.pdfDoc === doc
+      && (state.zooming || scrollActive || renderRunning || renderPending.size > 0) && waited < 12) {
+      await new Promise((r) => setTimeout(r, 80));
+      waited++;
+    }
+    if (token !== viewportHydrateToken || state.pdfDoc !== doc) return;
+    if (state.vp1Fetched.has(i)) continue;
+    try {
+      const page = await doc.getPage(i + 1);
+      const vp = page.getViewport({ scale: 1 });
+      if (token !== viewportHydrateToken || state.pdfDoc !== doc) return;
+      if (state.vp1Fetched.has(i)) continue;
+      state.vp1Fetched.add(i);
+      const prev = state.vp1Cache && state.vp1Cache[i];
+      if (prev && Math.abs(prev.width - vp.width) < 0.5 && Math.abs(prev.height - vp.height) < 0.5) continue;
+      state.vp1Cache[i] = vp;
+      state._metricsFor = null;
+      patchPageViewport(i, vp);
+      processed++;
+    } catch { state.vp1Fetched.add(i); }
+    if ((processed & 7) === 0) await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+function scheduleViewportHydration(doc) {
+  if (!doc) return;
+  const token = ++viewportHydrateToken;
+  const kick = () => {
+    if (token !== viewportHydrateToken || state.pdfDoc !== doc) return;
+    hydrateViewports(doc, token);
+  };
+  if (window.requestIdleCallback) window.requestIdleCallback(kick, { timeout: 800 });
+  else setTimeout(kick, 80);
+}
+
+// ===== 滚动锚点保护 =====
+// 页面占位尺寸与实际尺寸不一致时（尤其是各页宽度不一的竖排扫描本），
+// 更新页面尺寸会让后续页面整体位移，表现为阅读中「滑着滑着跳走」。
+// 这里在改尺寸前后记录视口中心所在页及其页内分数，改完把滚动位置修正回去。
+function withScrollAnchor(change) {
+  const viewer = $('viewer');
+  if (!viewer || !state.pageEls || !state.pageEls.length) { change(); return; }
+  const vrect = viewer.getBoundingClientRect();
+  const cx = vrect.left + vrect.width / 2;
+  const cy = vrect.top + vrect.height / 2;
+  const idx = Math.max(0, Math.min(state.pageEls.length - 1, (viewportCenterPage() || 1) - 1));
+  const el = state.pageEls[idx];
+  let r = el ? el.getBoundingClientRect() : null;
+  let anchored = false, fx = 0, fy = 0;
+  if (r && r.width > 0 && r.height > 0) {
+    fx = (cx - r.left) / r.width;
+    fy = (cy - r.top) / r.height;
+    anchored = true;
+  }
+  change();
+  if (!anchored || !el || !el.isConnected) return;
+  r = el.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return;
+  const dx = (r.left + fx * r.width) - cx;
+  const dy = (r.top + fy * r.height) - cy;
+  if (Math.abs(dx) > 0.75 || Math.abs(dy) > 0.75) {
+    const prev = viewer.style.scrollBehavior;
+    viewer.style.scrollBehavior = 'auto';
+    viewer.scrollLeft += dx;
+    viewer.scrollTop += dy;
+    viewer.style.scrollBehavior = prev;
+    // 竖排平滑滚动进行中时同步目标位置，避免修正后动画又把人拉回旧目标。
+    if (rtlScrollTarget !== null) rtlScrollTarget += dx;
+  }
+}
+
+// 设置 canvas 的 CSS 尺寸；若布局尺寸真的变化则保持阅读锚点不动。
+function setCanvasCssSize(canvas, width, height) {
+  const nw = Math.floor(width) + 'px';
+  const nh = Math.floor(height) + 'px';
+  if (canvas.style.width === nw && canvas.style.height === nh) return;
+  withScrollAnchor(() => {
+    canvas.style.width = nw;
+    canvas.style.height = nh;
+  });
 }
 
 // 渲染第 i 页（0-based）的 canvas 位图。
@@ -1201,8 +1329,7 @@ async function renderPageCanvas(i) {
     target.width = W;
     target.height = H;
     if (!upgrade) {
-      canvas.style.width = Math.floor(viewport.width) + 'px';
-      canvas.style.height = Math.floor(viewport.height) + 'px';
+      setCanvasCssSize(canvas, viewport.width, viewport.height);
     }
     const ctx = target.getContext('2d');
     // 先铺白底：部分 WebView2 会把「透明画布」合成成黑色块，铺白底可避免大画布首帧黑屏。
@@ -1220,8 +1347,7 @@ async function renderPageCanvas(i) {
     if (upgrade) {
       canvas.width = W;
       canvas.height = H;
-      canvas.style.width = Math.floor(viewport.width) + 'px';
-      canvas.style.height = Math.floor(viewport.height) + 'px';
+      setCanvasCssSize(canvas, viewport.width, viewport.height);
       canvas.getContext('2d').drawImage(target, 0, 0);
     }
     wrap.dataset.rendered = '1';
@@ -5627,6 +5753,8 @@ function initToolbarOverflow() {
   const exportIds = ['btn-export-word', 'btn-export-word-tr'];
   const collapseBtns = collapseOrder.map((id) => $(id)).filter(Boolean);
   const exportBtns = exportIds.map((id) => $(id)).filter(Boolean);
+  // 文字标签隐藏顺序：先隐藏次要「导出译文」，再隐藏「打开 PDF」，最后隐藏「导出 Word」。
+  const labelBtns = [$('btn-export-word-tr'), $('btn-open'), $('btn-export-word')].filter(Boolean);
   const items = [...collapseBtns, ...exportBtns];
   const home = new Map();      // 按钮 → 原 .tool-group
   const origIndex = new WeakMap(); // 原分组内所有子元素的初始位置（含非候选元素如缩放百分比）
@@ -5676,13 +5804,16 @@ function initToolbarOverflow() {
         (n && n.classList.contains('hidden')) || (p && p.classList.contains('hidden')));
     });
     moreWrap.classList.toggle('hidden', menu.children.length === 0);
-    // 紧凑/有折叠时收紧弹性留白，避免左侧功能折叠后在工具栏中间留下一大片空白。
-    toolbar.classList.toggle('condensed',
-      toolbar.classList.contains('compact') || menu.children.length > 0);
+    // 有收紧操作（图标模式/紧凑/收纳）时启用均匀分布，设置按钮始终贴右缘，不留右侧大片空白。
+    const tight = toolbar.classList.contains('compact')
+      || menu.children.length > 0
+      || labelBtns.some((b) => b.classList.contains('icon-only'));
+    toolbar.classList.toggle('condensed', tight);
   }
 
-  // 工具栏内容是否超出：取最右可见子元素右缘，与内容区右界比较。
+  // 工具栏内容是否超出：同时检查滚动溢出与最右可见子元素右缘。
   function overflowing() {
+    if (toolbar.scrollWidth > toolbar.clientWidth + 1) return true;
     let right = 0;
     for (const c of toolbar.children) {
       if (c.classList.contains('hidden')) continue;
@@ -5697,6 +5828,7 @@ function initToolbarOverflow() {
   function resetAll() {
     toolbar.querySelectorAll('.tool-group, .divider').forEach((el) => el.classList.remove('hidden'));
     toolbar.classList.remove('compact');
+    for (const b of labelBtns) b.classList.remove('icon-only');
     moreWrap.classList.remove('hidden');
     for (const btn of items) if (btn.parentElement === menu) restoreButton(btn);
     updateChrome();
@@ -5711,11 +5843,20 @@ function initToolbarOverflow() {
     if (width <= 0) return;
 
     resetAll();
-    // 阶段 1：空间不足 → 文字按钮先收起文字，只留图标（同时收紧工具栏间距）。
-    if (overflowing()) toolbar.classList.add('compact');
-    updateChrome();
+    // 阶段 1：逐级隐藏文字标签（每次只隐藏一个，尽量少留空白）。
+    for (const btn of labelBtns) {
+      if (!overflowing()) break;
+      btn.classList.add('icon-only');
+      updateChrome();
+    }
 
-    // 阶段 2：仍放不下 → 按频率从低到高逐个收进「更多」。
+    // 阶段 2：仍放不下 → 收紧控件尺寸（不改隐藏状态）。
+    if (overflowing()) {
+      toolbar.classList.add('compact');
+      updateChrome();
+    }
+
+    // 阶段 3：仍放不下 → 按频率从低到高逐个收进「更多」。
     const moved = [];
     while (overflowing() && moved.length < collapseBtns.length) {
       const next = collapseBtns.find((b) => b.parentElement !== menu);
@@ -5725,14 +5866,14 @@ function initToolbarOverflow() {
       updateChrome();
     }
 
-    // 阶段 3：仍放不下 → 两个导出按钮成对收进下拉。
+    // 阶段 4：仍放不下 → 两个导出按钮成对收进下拉。
     if (overflowing() && exportBtns.some((b) => b.parentElement !== menu)) {
       for (const b of exportBtns) moveToMenu(b);
       updateChrome();
     }
 
-    // 阶段 4：复原尝试——按优先级（导出按钮 → 最后收起的按钮 → …）逐个尝试放回，
-    // 放得下就保留，放不下再收回，保证折叠数量最小、不出现「还有大片空白却把功能藏了」。
+    // 阶段 5：复原尝试——优先恢复被收纳的功能按钮，再恢复被隐藏的文字标签，最后尝试撤销收紧尺寸；
+    // 放得下就保留，放不下再收回，保证折叠/隐藏数量最小、不浪费空间。
     const restoreCandidates = [...exportBtns.slice().reverse(), ...moved.slice().reverse()];
     for (const btn of restoreCandidates) {
       if (btn.parentElement !== menu) continue;
@@ -5740,6 +5881,24 @@ function initToolbarOverflow() {
       updateChrome();
       if (overflowing()) {
         moveToMenu(btn);
+        updateChrome();
+      }
+    }
+    for (let k = labelBtns.length - 1; k >= 0; k--) {
+      const btn = labelBtns[k];
+      if (!btn.classList.contains('icon-only') || btn.parentElement === menu) continue;
+      btn.classList.remove('icon-only');
+      updateChrome();
+      if (overflowing()) {
+        btn.classList.add('icon-only');
+        updateChrome();
+      }
+    }
+    if (toolbar.classList.contains('compact')) {
+      toolbar.classList.remove('compact');
+      updateChrome();
+      if (overflowing()) {
+        toolbar.classList.add('compact');
         updateChrome();
       }
     }

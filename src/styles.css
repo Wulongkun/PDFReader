@@ -172,12 +172,16 @@ html.perf .toast { animation: none !important; }
   box-shadow: 0 1px 2px rgba(47, 95, 224, 0.35);
 }
 .toolbar .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
-/* 紧凑或有按钮收进「更多」时：弹性留白不再撑开，避免工具栏中间出现大片空白 */
-.toolbar.condensed .spacer { flex: 0 1 auto; min-width: 8px; }
-/* 空间不足时，文字按钮先收起文字、只留图标，并收紧控件尺寸（由 overflow 逻辑加 .compact 类） */
+/* 紧凑或准紧凑时：去掉弹性留白，改用均匀分布（设置按钮始终贴右缘），
+   避免工具栏中间或最右侧出现一大片空白浪费空间 */
+.toolbar.condensed { justify-content: space-between; }
+.toolbar.condensed .spacer { display: none; }
+/* 单个文字按钮的图标模式（由 overflow 逻辑按可用宽度逐级切换，避免一次性全隐藏留大片空白） */
+.toolbar .btn.icon-only { padding: 6px; }
+.toolbar .btn.icon-only .btn-text { display: none; }
+/* 仍放不下时收紧控件尺寸 */
 .toolbar.compact { gap: 3px; padding: 6px 8px; min-height: 48px; }
 .toolbar.compact .tool-group { gap: 2px; }
-.toolbar.compact .btn-text { display: none; }
 .toolbar.compact .btn-open,
 .toolbar.compact .btn-primary { padding: 6px; min-height: 30px; height: 30px; }
 .toolbar.compact .icon-btn { width: 30px; height: 30px; min-height: 30px; }
