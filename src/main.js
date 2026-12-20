@@ -3413,7 +3413,10 @@ async function getPageColumns(pageNo) {
         cover = (x1 - x0) / vp1.width;
       }
       if (cols.length < 2 || cover < 0.6) cols = await detectColumnsFromImage(pageNo);
-    } catch (e) { cols = []; }
+    } catch (e) {
+      cols = [];
+      logDiag('[cols] 列识别失败：' + (e && e.message ? e.message : String(e)));
+    }
     state.colsByPage.set(pageNo, cols);
   }
   return state.colsByPage.get(pageNo);
@@ -3504,6 +3507,7 @@ function stripEdgeTitles(cols) {
 // 用「峰谷」切分：找列心峰，峰间谷深相对较高峰 < 0.4 即判为列缝（比全局阈值稳，窄缝也能分开）。
 // 返回 [{ x0, x1, y0, y1 }]（canvas 坐标，y 自上而下，自右向左排序），y0/y1 为每列自身的墨迹范围。
 function columnsInBand(lum, W, top, bottom) {
+  const H = Math.round(lum.length / W);
   const colInk = new Float32Array(W);
   for (let y = top; y < bottom; y++) {
     const row = y * W;
