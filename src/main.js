@@ -2280,7 +2280,10 @@ function extractTextItems(items) {
     const vx = c / clen, vy = d / clen;
     const adv = it.width || 0;
     const size = it.height || len;
-    const asc = size * 1.0, desc = size * 0.4;
+    // 竖排旋转时字形高度方向是水平的：横向估算收紧到约一字宽，避免高亮左右留白过大；
+    // 未旋转时保留较宽裕的上下界（顶部留白/底部下沉覆盖）。
+    const asc = rotated ? size * 0.82 : size * 1.0;
+    const desc = rotated ? size * 0.18 : size * 0.4;
     const ex = x + ux * adv, ey = y + uy * adv;
     const bxs = [x + vx * asc, x - vx * desc, ex + vx * asc, ex - vx * desc];
     const bys = [y + vy * asc, y - vy * desc, ey + vy * asc, ey - vy * desc];
@@ -3189,7 +3192,7 @@ async function extractCurrentPage(withOcr, pageNo) {
     const columns = result.columns
       .map((c) => {
         // OCR 包围盒通常贴得很紧，首尾字符容易被裁掉：上下左右留出少量余量并限制在页内。
-        const padX = Math.max(2, c.w * 0.08);
+        const padX = Math.max(1, c.w * 0.03);
         const padY = Math.max(4, c.w * 0.32, c.h * 0.015);
         const px0 = Math.max(0, c.x - padX);
         const px1 = Math.min(vp1.width * scale, c.x + c.w + padX);
@@ -3288,8 +3291,8 @@ function createHighlightLayer(className, pageNo, x0, x1, y0, y1) {
   const cy1 = Math.max(0, Math.min(vp1.height, y1));
   if (!(cx1 > cx0 && cy1 > cy0)) return null;
   const pageW = vp1.width * scale, pageH = vp1.height * scale;
-  // 顶部多留一点距离避免边框贴字；底部多延伸一点覆盖字形下沉部分。
-  const padX = 3, padTop = 4, padBottom = 6;
+  // 顶部多留一点距离避免边框贴字；底部多延伸一点覆盖字形下沉部分；左右留白收窄。
+  const padX = 1, padTop = 4, padBottom = 6;
   const left = Math.max(0, cx0 * scale - padX);
   const right = Math.min(pageW, cx1 * scale + padX);
   const top = Math.max(0, (vp1.height - cy1) * scale - padTop);
