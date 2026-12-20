@@ -2280,7 +2280,7 @@ function extractTextItems(items) {
     const vx = c / clen, vy = d / clen;
     const adv = it.width || 0;
     const size = it.height || len;
-    const asc = size * 0.9, desc = size * 0.28;
+    const asc = size * 1.0, desc = size * 0.4;
     const ex = x + ux * adv, ey = y + uy * adv;
     const bxs = [x + vx * asc, x - vx * desc, ex + vx * asc, ex - vx * desc];
     const bys = [y + vy * asc, y - vy * desc, ey + vy * asc, ey - vy * desc];
@@ -2358,11 +2358,11 @@ function detectVerticalColumns(items) {
       const x1Fallback = rot ? centerX + colW / 2 : Math.max(...xs) + colW;
       // 用字形真实包围盒取列几何：覆盖首尾字符的字高/升降部，避免上下两端高亮漏盖。
       const colSize = median(c.map((i) => i.size)) || charW;
-      const padY = colSize * 0.08;
+      const padY = colSize * 0.22;
       const bx0 = Math.min(...c.map((i) => (i.bx0 != null ? i.bx0 : x0Fallback)));
       const bx1 = Math.max(...c.map((i) => (i.bx1 != null ? i.bx1 : x1Fallback)));
-      const by0 = Math.min(...c.map((i) => (i.by0 != null ? i.by0 : i.y - colSize * 0.28))) - padY;
-      const by1 = Math.max(...c.map((i) => (i.by1 != null ? i.by1 : i.y + colSize * 0.9))) + padY;
+      const by0 = Math.min(...c.map((i) => (i.by0 != null ? i.by0 : i.y - colSize * 0.4))) - padY;
+      const by1 = Math.max(...c.map((i) => (i.by1 != null ? i.by1 : i.y + colSize * 1.0))) + padY;
       return {
         x0: bx0,
         x1: bx1,
@@ -2460,8 +2460,8 @@ function buildLines(items, center) {
       // 文字版 PDF 若需识别公式，由云端引擎整页转图片走 GLM（见 extractCurrentPage）。
       const text = part.filter((i) => !i.math).map((i) => i.str).join(' ').trim();
       const lineSize = Math.max(...part.map((i) => i.size));
-      const lineY0 = Math.min(...part.map((i) => (i.by0 != null ? i.by0 : i.y - (i.size || 8) * 0.28)));
-      const lineY1 = Math.max(...part.map((i) => (i.by1 != null ? i.by1 : i.y + (i.size || 8) * 0.9)));
+      const lineY0 = Math.min(...part.map((i) => (i.by0 != null ? i.by0 : i.y - (i.size || 8) * 0.4)));
+      const lineY1 = Math.max(...part.map((i) => (i.by1 != null ? i.by1 : i.y + (i.size || 8) * 1.0)));
       lines.push({
         y: part[0].y,
         text,
@@ -3189,8 +3189,8 @@ async function extractCurrentPage(withOcr, pageNo) {
     const columns = result.columns
       .map((c) => {
         // OCR 包围盒通常贴得很紧，首尾字符容易被裁掉：上下左右留出少量余量并限制在页内。
-        const padX = Math.max(1, c.w * 0.05);
-        const padY = Math.max(3, c.w * 0.22, c.h * 0.01);
+        const padX = Math.max(2, c.w * 0.08);
+        const padY = Math.max(4, c.w * 0.32, c.h * 0.015);
         const px0 = Math.max(0, c.x - padX);
         const px1 = Math.min(vp1.width * scale, c.x + c.w + padX);
         const pyTop = Math.max(0, c.y - padY);
@@ -3288,11 +3288,12 @@ function createHighlightLayer(className, pageNo, x0, x1, y0, y1) {
   const cy1 = Math.max(0, Math.min(vp1.height, y1));
   if (!(cx1 > cx0 && cy1 > cy0)) return null;
   const pageW = vp1.width * scale, pageH = vp1.height * scale;
-  const pad = 2;
-  const left = Math.max(0, cx0 * scale - pad);
-  const right = Math.min(pageW, cx1 * scale + pad);
-  const top = Math.max(0, (vp1.height - cy1) * scale - pad);
-  const bottom = Math.min(pageH, (vp1.height - cy0) * scale + pad);
+  // 顶部多留一点距离避免边框贴字；底部多延伸一点覆盖字形下沉部分。
+  const padX = 3, padTop = 4, padBottom = 6;
+  const left = Math.max(0, cx0 * scale - padX);
+  const right = Math.min(pageW, cx1 * scale + padX);
+  const top = Math.max(0, (vp1.height - cy1) * scale - padTop);
+  const bottom = Math.min(pageH, (vp1.height - cy0) * scale + padBottom);
   if (right - left <= 0 || bottom - top <= 0) return null;
   const div = document.createElement('div');
   div.className = className;
@@ -3769,8 +3770,8 @@ function detectHorizontalLines(items, vp1) {
     return {
       x0: l.x0, x1: l.x1,
       // 用字形包围盒，完整覆盖字顶与字底（首行/末行不再漏高亮）。
-      y0: l.y0 != null ? l.y0 : l.y - size * 0.28,
-      y1: l.y1 != null ? l.y1 : l.y + size * 0.9,
+      y0: l.y0 != null ? l.y0 : l.y - size * 0.4,
+      y1: l.y1 != null ? l.y1 : l.y + size * 1.0,
       text,
     };
   }).filter((l) => l.text);
