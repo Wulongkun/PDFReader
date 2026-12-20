@@ -3191,19 +3191,27 @@ async function extractCurrentPage(withOcr, pageNo) {
     const vp1 = page.getViewport({ scale: 1 });
     const columns = result.columns
       .map((c) => {
-        // OCR 包围盒通常贴得很紧，首尾字符容易被裁掉：上下左右留出少量余量并限制在页内。
-        const padX = Math.max(1, c.w * 0.03);
-        const padY = Math.max(4, c.w * 0.32, c.h * 0.015);
-        const px0 = Math.max(0, c.x - padX);
-        const px1 = Math.min(vp1.width * scale, c.x + c.w + padX);
-        const pyTop = Math.max(0, c.y - padY);
-        const pyBot = Math.min(vp1.height * scale, c.y + c.h + padY);
+        // GLM-OCR 的 bbox_2d 是相对整页图片的 0~1000 归一化坐标（并非像素坐标）：
+        // 先按 0~1000 映射回页面 pt 尺寸，再加少量视觉余量。
+        const nx0 = (c.x / 1000) * vp1.width;
+        const nx1 = ((c.x + c.w) / 1000) * vp1.width;
+        const nyTop = (c.y / 1000) * vp1.height;
+        const nyBot = ((c.y + c.h) / 1000) * vp1.height;
+        const bw = Math.max(0.5, nx1 - nx0);
+        const bh = Math.max(0.5, nyBot - nyTop);
+        // 左右只留很窄的余量；上下略多留，覆盖首尾字形。
+        const padX = Math.min(bw * 0.25, Math.max(0.5, bw * 0.03));
+        const padY = Math.min(bh * 0.15, Math.max(1, bw * 0.12, bh * 0.008));
+        const x0 = Math.max(0, nx0 - padX);
+        const x1 = Math.min(vp1.width, nx1 + padX);
+        const topPix = Math.max(0, nyTop - padY);
+        const botPix = Math.min(vp1.height, nyBot + padY);
         return {
-          // 像素坐标（左上原点、y 向下）→ PDF 用户坐标（pt、y 向上）
-          x0: px0 / scale,
-          x1: px1 / scale,
-          y1: vp1.height - pyTop / scale,
-          y0: vp1.height - pyBot / scale,
+          x0,
+          x1,
+          // 屏幕坐标（y 向下）→ PDF 用户坐标（pt、y 向上）
+          y1: vp1.height - topPix,
+          y0: vp1.height - botPix,
           text: (c.text || '').trim(),
         };
       })
