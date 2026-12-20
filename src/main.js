@@ -33,6 +33,7 @@ const state = {
   rtl: false,             // 竖排古籍阅读模式：页面水平从右往左连续排列（第 1 页在最右）
   pro: false,             // 是否已激活 Pro（解锁导出三件套）
   sidebarPinned: false,   // 悬浮翻译栏是否固定（固定后点击 PDF 画布不收起）
+  highlightOn: true,      // 高亮开关（跨会话记忆）：false 时隐藏当前列/行高亮
   renderedPages: new Set(), // 当前已渲染（占用画布内存）的页面索引
   _openEpoch: 0,          // 打开文档代次：快速连续打开时丢弃过期的异步结果
   _indicatorPage: -1,     // 上次写入页码指示的页码（用于跳过滚动时的重复 DOM 写入）
@@ -234,9 +235,13 @@ function requirePro() {
   return false;
 }
 
-// ── 列/行导航位置记忆 ──
+// ── 高亮开关 + 高亮位置记忆 ──
 
-// 记录某本书的列/行位置（竖排=列 / 横排=行），按 PDF 路径键控，跨会话记忆。
+// 高亮是否显示（开关，跨会话记忆）。默认开启。
+const HIGHLIGHT_KEY = 'highlight-on';
+try { state.highlightOn = localStorage.getItem(HIGHLIGHT_KEY) !== '0'; } catch { /* 默认开启 */ }
+
+// 记录某本书的高亮位置（竖排=列 / 横排=行），按 PDF 路径键控，跨会话记忆。
 function cursorKey(kind) { return 'hl-cursor-' + kind + '-' + (state.path || ''); }
 function readCursor(kind) {
   try {
@@ -249,6 +254,25 @@ function readCursor(kind) {
 function saveCursor(kind, page, index) {
   if (!state.path) return;
   try { localStorage.setItem(cursorKey(kind), JSON.stringify({ page, index })); } catch { /* 忽略 */ }
+}
+
+// 打开/关闭高亮（工具栏按钮）。关闭时隐藏当前列/行高亮，但不影响导航；开启时恢复。
+function toggleHighlight() {
+  state.highlightOn = !state.highlightOn;
+  try { localStorage.setItem(HIGHLIGHT_KEY, state.highlightOn ? '1' : '0'); } catch { /* 忽略 */ }
+  const btn = $('btn-highlight');
+  if (btn) {
+    btn.classList.toggle('active', state.highlightOn);
+    btn.title = state.highlightOn ? '关闭高亮' : '打开高亮';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  if (state.highlightOn) {
+    refreshColCurrent();
+    refreshLineCurrent();
+  } else {
+    clearColCurrent();
+    clearLineCurrent();
+  }
 }
 
 // 缺少 API Key：弹窗提示 + 教程链接，可直达设置（替代原来仅状态栏一行字）。
@@ -724,6 +748,9 @@ async function applyOrientationResult(rtl, opts) {
     else wrap.scrollIntoView({ block: 'start', behavior: 'auto' });
   }
   updatePageIndicator(page);
+  if (!opts || opts.cursor !== false) {
+    if (state.rtl) colAutoDetect(); else lineAutoDetect();
+  }
 }
 
 // 扫描页方向的后台投影检测：不阻塞打开，完成后写回缓存并在需要时切到竖排。
@@ -869,8 +896,11 @@ async function loadPdfData(path, name, epoch) {
   state.scale = 1.2;
   state.extractedText = '';
   state.extractedColumns = [];
+  clearColHighlight();
+  clearColCurrent();
   state.colsByPage = new Map();
   state.colCursor = null;
+  clearLineCurrent();
   state.linesByPage = new Map();
   state.lineCursor = null;
   state.tocItems = null;
@@ -954,6 +984,8 @@ async function loadPdfData(path, name, epoch) {
     }
     updatePageIndicator();
   }
+  if (state.rtl) colAutoDetect();
+  else lineAutoDetect();
   // 扫描页/文本不足：后台做图像投影检测，识别出竖排时自动切换。
   if (orient.pending && state.pdfDoc === docRef) scheduleBackgroundOrientation(path, docRef);
   setStatus(detected === true ? '检测到竖排排版，已切换竖排阅读模式'
@@ -1089,6 +1121,7 @@ async function rebuildPages(preRendered) {
   container.style.setProperty('--page-gap', (18 * scale) + 'px');
 
   container.innerHTML = '';
+  clearColHighlight(); // 页面重建会销毁高亮层，同步复位高亮状态（避免残留旧列）
   renderPending.clear(); // 页面已重建，清掉旧页面遗留的待渲染索引
   state.renderedPages.clear();
   const frag = document.createDocumentFragment();
@@ -1132,6 +1165,8 @@ async function rebuildPages(preRendered) {
   container.appendChild(frag);
   $('zoom-info').textContent = Math.round(scale * 100) + '%';
   syncRtlMinHeight();
+  refreshColCurrent();
+  refreshLineCurrent();
   // 后台补全各页真实尺寸（优先当前页附近），修正占位尺寸差异，滚动不再跳动。
   scheduleViewportHydration(state.pdfDoc);
 }
@@ -2187,6 +2222,8 @@ async function fitWidth() {
       else wrap.scrollIntoView({ block: 'center', behavior: 'auto' });
     }
     syncRtlMinHeight();
+    refreshColCurrent();
+    refreshLineCurrent();
     updatePageIndicator();
     // 窗口拖动缩放会连续触发 fitWidth：等停稳后再重绘可见页，避免反复重渲染卡顿。
     clearTimeout(fitRenderTimer);
@@ -3220,18 +3257,87 @@ async function extractText() {
   }
 }
 
-// 把竖排列渲染进「识别文字栏」：每列一个块（从右往左）。
+// 把竖排列渲染进「识别文字栏」：每列一个块（从右往左），悬停时在 PDF 上高亮对应列。
 function renderExtractedColumns(columns) {
   const el = $('text-content');
   el.classList.remove('markdown');
   el.innerHTML = columns.map((c) => (
-    `<div class="extract-col"><span class="extract-col-text">${escapeHtml(c.text)}</span></div>`
+    `<div class="extract-col" data-page="${c.page}" data-x0="${c.x0}" data-x1="${c.x1}" data-y0="${c.y0}" data-y1="${c.y1}">` +
+    `<span class="extract-col-text">${escapeHtml(c.text)}</span></div>`
   )).join('');
 }
 
-// ===== 竖排列导航滚动 =====
+// 悬停高亮当前高亮层（单例），避免每次移动都新建 DOM。
+let colHighlightEl = null;
+let colHighlightKey = null;
+
+function clearColHighlight() {
+  if (colHighlightEl) {
+    try { colHighlightEl.remove(); } catch { /* 已随页面重建移除 */ }
+    colHighlightEl = null;
+  }
+  colHighlightKey = null;
+}
+
+// 创建统一的高亮层：PDF 坐标 → CSS 像素，外扩 2px（避免边框压住首尾字形）并限制在页面内。
+function createHighlightLayer(className, pageNo, x0, x1, y0, y1) {
+  const wrap = state.pageEls && state.pageEls[pageNo - 1];
+  const vp1 = state.vp1Cache && state.vp1Cache[pageNo - 1];
+  if (!wrap || !vp1) return null;
+  const scale = currentScale();
+  if (!(scale > 0)) return null;
+  const cx0 = Math.max(0, Math.min(vp1.width, x0));
+  const cx1 = Math.max(0, Math.min(vp1.width, x1));
+  const cy0 = Math.max(0, Math.min(vp1.height, y0));
+  const cy1 = Math.max(0, Math.min(vp1.height, y1));
+  if (!(cx1 > cx0 && cy1 > cy0)) return null;
+  const pageW = vp1.width * scale, pageH = vp1.height * scale;
+  // 顶部多留一点距离避免边框贴字；底部多延伸一点覆盖字形下沉部分；左右留白收窄。
+  const padX = 1, padTop = 4, padBottom = 6;
+  const left = Math.max(0, cx0 * scale - padX);
+  const right = Math.min(pageW, cx1 * scale + padX);
+  const top = Math.max(0, (vp1.height - cy1) * scale - padTop);
+  const bottom = Math.min(pageH, (vp1.height - cy0) * scale + padBottom);
+  if (right - left <= 0 || bottom - top <= 0) return null;
+  const div = document.createElement('div');
+  div.className = className;
+  div.style.left = left + 'px';
+  div.style.top = top + 'px';
+  div.style.width = (right - left) + 'px';
+  div.style.height = (bottom - top) + 'px';
+  wrap.appendChild(div);
+  return div;
+}
+
+// 在指定页（1-based）上高亮一列（几何为 PDF 用户坐标，y 向上）。
+// 注意：不重置 colHighlightKey——同列内移动时由调用方用 key 去重，避免反复重建闪烁。
+function showColHighlight(pageNo, x0, x1, y0, y1) {
+  if (colHighlightEl) { try { colHighlightEl.remove(); } catch { /* 已随页面重建移除 */ } colHighlightEl = null; }
+  colHighlightEl = createHighlightLayer('col-highlight', pageNo, x0, x1, y0, y1);
+}
+
+// ===== 竖排列导航：↓/↑ 或点击在列间移动，始终高亮当前列，读竖排古籍不串行 =====
+let colCurrentEl = null;
 let colNavBusy = false;
 let colScrollAnim = null;
+
+function clearColCurrent() {
+  if (colCurrentEl) { try { colCurrentEl.remove(); } catch { /* 已随页面重建移除 */ } colCurrentEl = null; }
+}
+
+// 在指定页（1-based）的列上绘制常亮高亮（几何为 PDF 用户坐标，y 向上）。
+function showColCurrent(pageNo, col) {
+  clearColCurrent();
+  if (!state.highlightOn) return;
+  colCurrentEl = createHighlightLayer('col-current', pageNo, col.x0, col.x1, col.y0, col.y1);
+}
+
+// 页面重建/缩放后按当前光标重新定位常亮高亮（旧元素已随重建销毁）。
+function refreshColCurrent() {
+  if (!state.colCursor) return;
+  const cols = state.colsByPage ? state.colsByPage.get(state.colCursor.page) : null;
+  if (cols && cols.length) showColCurrent(state.colCursor.page, cols[state.colCursor.index]);
+}
 
 // 平滑滚动 viewer 到指定 scrollLeft/scrollTop（rAF 缓动，帧率无关）。
 function animateViewerScroll(targetLeft, targetTop) {
@@ -3271,12 +3377,13 @@ function colScrollTo(pageNo, col) {
   animateViewerScroll(targetLeft, targetTop);
 }
 
-// 设为某页第 index 列（0-based，右→左顺序）并滚动到该列。
+// 设为某页第 index 列（0-based，右→左顺序），并高亮 + 滚动。
 function colGoTo(pageNo, index) {
   const cols = state.colsByPage ? state.colsByPage.get(pageNo) : null;
   if (!cols || index < 0 || index >= cols.length) return false;
   state.colCursor = { page: pageNo, index };
   saveCursor('col', pageNo, index);
+  showColCurrent(pageNo, cols[index]);
   colScrollTo(pageNo, cols[index]);
   return true;
 }
@@ -3573,10 +3680,60 @@ async function colNavigate(delta) {
   }
 }
 
-// ===== 横排行导航：↓/↑ 逐行移动并翻译该行 =====
+// 打开竖排书后自动识别当前页列并高亮（不滚动，保持整页视图）。
+// 若上次曾在此页高亮过某列，恢复到那一列（跨会话记忆高亮位置）。
+async function colAutoDetect() {
+  if (!state.rtl || !state.pdfDoc) return;
+  const page = rtlCurrentPage() || 1;
+  const cols = await getPageColumns(page);
+  if (cols && cols.length) {
+    const saved = readCursor('col');
+    const useSaved = saved && saved.page === page;
+    const index = useSaved ? Math.min(Math.max(0, saved.index), cols.length - 1) : 0;
+    state.colCursor = { page, index };
+    saveCursor('col', page, index);
+    showColCurrent(page, cols[index]);
+  }
+}
+
+// 打开横排书后恢复上次高亮的行（跨会话记忆；文本层无法聚行时自然无高亮）。
+async function lineAutoDetect() {
+  if (state.rtl || !state.pdfDoc) return;
+  const page = state.pageNum || 1;
+  const lines = await getPageLines(page);
+  if (lines && lines.length) {
+    const saved = readCursor('line');
+    const useSaved = saved && saved.page === page;
+    const index = useSaved ? Math.min(Math.max(0, saved.index), lines.length - 1) : 0;
+    state.lineCursor = { page, index };
+    saveCursor('line', page, index);
+    showLineCurrent(page, lines[index]);
+  }
+}
+
+// ===== 横排行导航：↓/↑ 逐行移动，高亮当前行并翻译该行 =====
+let lineCurrentEl = null;
 let lineNavBusy = false;
 let lineTranslateTimer = null;
 let lineNoKeyHint = false;
+
+function clearLineCurrent() {
+  if (lineCurrentEl) { try { lineCurrentEl.remove(); } catch { /* 已随页面重建移除 */ } lineCurrentEl = null; }
+}
+
+// 在指定页（1-based）上高亮一行（几何为 PDF 用户坐标，y 向上）。
+function showLineCurrent(pageNo, line) {
+  clearLineCurrent();
+  if (!state.highlightOn) return;
+  lineCurrentEl = createHighlightLayer('line-current', pageNo, line.x0, line.x1, line.y0, line.y1);
+}
+
+// 页面重建/缩放后按当前光标重新定位当前行高亮。
+function refreshLineCurrent() {
+  if (!state.lineCursor) return;
+  const lines = state.linesByPage ? state.linesByPage.get(state.lineCursor.page) : null;
+  if (lines && lines.length) showLineCurrent(state.lineCursor.page, lines[state.lineCursor.index]);
+}
 
 // 把当前行滚到视野纵向中上部（横向不滚动）。
 function lineScrollTo(pageNo, line) {
@@ -3598,6 +3755,7 @@ function lineGoTo(pageNo, index) {
   if (!lines || index < 0 || index >= lines.length) return false;
   state.lineCursor = { page: pageNo, index };
   saveCursor('line', pageNo, index);
+  showLineCurrent(pageNo, lines[index]);
   lineScrollTo(pageNo, lines[index]);
   scheduleLineTranslate(lines[index].text);
   return true;
@@ -5299,11 +5457,32 @@ function bindEvents() {
     });
   }
   $('btn-reading').addEventListener('click', toggleReadingMode);
+  $('btn-highlight').addEventListener('click', toggleHighlight);
+  const hlBtn = $('btn-highlight');
+  hlBtn.classList.toggle('active', state.highlightOn);
+  hlBtn.title = state.highlightOn ? '关闭高亮' : '打开高亮';
+  hlBtn.setAttribute('aria-label', hlBtn.title);
   $('btn-toc').addEventListener('click', toggleToc);
   $('toc-generate').addEventListener('click', generateToc);
   $('btn-toc-collapse').addEventListener('click', closeToc);
   $('btn-sidebar-pin').addEventListener('click', toggleSidebarPin);
   $('btn-sidebar-close').addEventListener('click', collapseSidebar);
+  // 「识别文字栏」竖排列悬停：在 PDF 画布上高亮对应列（事件委托，列块动态生成）。
+  $('text-content').addEventListener('mouseover', (e) => {
+    const col = e.target && e.target.closest ? e.target.closest('.extract-col') : null;
+    if (!col) { clearColHighlight(); return; }
+    const key = `${col.dataset.page}|${col.dataset.x0}|${col.dataset.x1}|${col.dataset.y0}|${col.dataset.y1}`;
+    if (colHighlightKey === key) return; // 同列内移动不重建，避免闪烁
+    colHighlightKey = key;
+    showColHighlight(
+      Number(col.dataset.page),
+      Number(col.dataset.x0),
+      Number(col.dataset.x1),
+      Number(col.dataset.y0),
+      Number(col.dataset.y1),
+    );
+  });
+  $('text-content').addEventListener('mouseleave', clearColHighlight);
   // 竖排列导航：↓ 下一列、↑ 上一列（阅读顺序从右往左）。
   window.addEventListener('keydown', (e) => {
     if (!state.pdfDoc) return;
@@ -5338,6 +5517,7 @@ function bindEvents() {
       if (hit >= 0) {
         state.colCursor = { page: pageNo, index: hit };
         saveCursor('col', pageNo, hit);
+        showColCurrent(pageNo, cols[hit]);
       }
     } else {
       const lines = await getPageLines(pageNo);
@@ -5348,6 +5528,7 @@ function bindEvents() {
       if (hit >= 0) {
         state.lineCursor = { page: pageNo, index: hit };
         saveCursor('line', pageNo, hit);
+        showLineCurrent(pageNo, lines[hit]);
       }
     }
   });
