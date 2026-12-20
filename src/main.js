@@ -237,9 +237,13 @@ function requirePro() {
 
 // ── 高亮开关 + 高亮位置记忆 ──
 
-// 高亮是否显示（开关，跨会话记忆）。默认开启。
-const HIGHLIGHT_KEY = 'highlight-on';
-try { state.highlightOn = localStorage.getItem(HIGHLIGHT_KEY) !== '0'; } catch { /* 默认开启 */ }
+// 高亮是否显示（开关，跨会话记忆）。使用新键 v2：旧键曾保存过关闭状态，
+// 会导致恢复高亮功能后仍默认不显示，这里重置为默认开启。
+const HIGHLIGHT_KEY = 'highlight-on-v2';
+try {
+  localStorage.removeItem('highlight-on');
+  state.highlightOn = localStorage.getItem(HIGHLIGHT_KEY) !== '0';
+} catch { /* 默认开启 */ }
 
 // 记录某本书的高亮位置（竖排=列 / 横排=行），按 PDF 路径键控，跨会话记忆。
 function cursorKey(kind) { return 'hl-cursor-' + kind + '-' + (state.path || ''); }
