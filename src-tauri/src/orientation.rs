@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// 检测算法版本：升级检测逻辑时递增，旧版本的缓存会自动失效重新判定。
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// 排版方向编码：1 = 竖排，0 = 横排，-1 = 无法判定（也缓存，避免反复检测同一本无法判定的书）。
 #[derive(Debug, Clone, Serialize, Deserialize)]

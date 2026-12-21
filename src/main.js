@@ -271,6 +271,7 @@ function toggleHighlight() {
     btn.title = state.highlightOn ? '关闭高亮' : '打开高亮';
     btn.setAttribute('aria-label', btn.title);
   }
+  updateNavButtonTitles();
   if (state.highlightOn) {
     refreshColCurrent();
     refreshLineCurrent();
@@ -557,7 +558,7 @@ function otsuThreshold(gray) {
   const total = gray.length;
   let sum = 0;
   for (let i = 0; i < 256; i++) sum += i * hist[i];
-  let sumB = 0, wB = 0, best = -1, bestVar = 0;
+  let sumB = 0, wB = 0, best = -1, bestVar = 0, bestLo = 0, bestHi = 0;
   for (let t = 0; t < 256; t++) {
     wB += hist[t];
     if (!wB) continue;
@@ -566,9 +567,11 @@ function otsuThreshold(gray) {
     sumB += t * hist[t];
     const mB = sumB / wB, mF = (sum - sumB) / wF;
     const v = wB * wF * (mB - mF) * (mB - mF);
-    if (v > bestVar) { bestVar = v; best = t; }
+    if (v > bestVar) { bestVar = v; best = t; bestLo = t; bestHi = t; }
+    else if (best >= 0 && v === bestVar) bestHi = t;
   }
-  return best < 0 ? 128 : best;
+  // 纯黑白扫描页（0/255）在多个阈值下方差相同，取平台中点避免算出阈值 0 而漏掉所有墨迹。
+  return best < 0 ? 128 : ((bestLo + bestHi) >> 1);
 }
 
 // 数 profile[start..end] 里「墨迹连段」的数量；profile[i] >= minInk 视为有墨迹。
@@ -587,7 +590,8 @@ async function detectVerticalByProjection(page) {
   // 投影法低分辨率即可，比整页高质量 OCR 快得多；后台检测用更低分辨率减少卡顿。
   const vp1 = page.getViewport({ scale: 1 });
   const maxEdge = Math.max(vp1.width, vp1.height);
-  const scale = Math.max(1, (perfMode ? 600 : 900) / maxEdge);
+  // 大尺寸扫描页（如 1634×2400pt）必须允许缩小渲染，否则 1:1 画布会非常慢且容易拍成纯黑白。
+  const scale = Math.max(0.1, (perfMode ? 600 : 900) / maxEdge);
   const canvas = await pageToCanvas(page, scale);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -638,11 +642,12 @@ async function detectVerticalByProjection(page) {
   logDiag(`[proj] rowRuns=${rowRuns} colRuns=${colRuns} box=${left},${top}-${right},${bottom} area=${(contentArea / pageArea * 100).toFixed(1)}% ink=${(totalInk / pageArea * 100).toFixed(2)}% scale=${scale.toFixed(2)}`);
   if (contentArea < pageArea * 0.25) return null;   // 内容区不足页面 1/4（空白/窄条）→ 不作数
   if (totalInk < pageArea * 0.005) return null;     // 墨迹过少 → 同样不作数
-  // 方向判定。夹批/眉批（评本）会在行方向额外制造大量墨迹段，使 rowRuns 虚高，
-  // 因此「列投影分节数」本身是更可靠的竖排信号：横排书几乎不会出现 8 列以上的分节，
-  // 而古籍半叶正文通常有 14~20 列（参见红楼梦三家评本 colRuns=18、rowRuns 却达 9~20）。
-  // 宽行距/大字本竖排可能只有 4~7 列，因此列数阈值放宽为 4 且显著多于行段数，
-  // 或 8 列以上且不少于行段数。
+  // 方向判定。夹批/眉批（评本）会在行方向额外制造大量墨迹段，使 rowRuns 虚高；
+  // 现代竖排/表格页字符按行对齐，字符行缝也会让 rowRuns 高于 colRuns。
+  // 因此列投影分节数本身是更可靠的竖排信号：横排书通常只有 1~6 列分节，
+  // 竖排正文/表格通常有 10 列以上。列数 >=10 直接判竖排，避免被行段数反压。
+  // 宽行距/大字本竖排可能只有 4~7 列，保留旧规则：列数显著多于行段数，或少列但不少于行段数。
+  if (colRuns >= 10) return true;
   if (rowRuns >= 3 && rowRuns > colRuns * 1.8) return false;   // 行投影显著更多 → 横排
   if (colRuns >= 4 && (colRuns >= rowRuns * 1.5 || (colRuns >= 8 && colRuns >= rowRuns))) return true;
   return null;                                               // 图文混合/不确定
@@ -733,6 +738,22 @@ async function resolveOrientation(path, doc) {
   return { detected: null, pending: true };
 }
 
+// 翻页按钮提示随排版方向与高亮开关变化：竖排高亮开启时 ←/→ 用于移动当前列高亮。
+function updateNavButtonTitles() {
+  const prev = $('btn-prev'), next = $('btn-next');
+  if (!prev || !next) return;
+  if (!state.rtl) {
+    prev.title = '上一页（← / ↑）';
+    next.title = '下一页（→ / ↓）';
+  } else if (state.highlightOn) {
+    prev.title = '上一页（↑）';
+    next.title = '下一页（↓）';
+  } else {
+    prev.title = '上一页（→ / ↑）';
+    next.title = '下一页（← / ↓）';
+  }
+}
+
 // 应用排版方向结果（重新排布页面并保持当前页）；opts.page 指定保持显示的页。
 async function applyOrientationResult(rtl, opts) {
   if (!state.pdfDoc) return;
@@ -741,9 +762,7 @@ async function applyOrientationResult(rtl, opts) {
   $('pdf-pages').classList.toggle('rtl', state.rtl);
   document.body.classList.toggle('rtl', state.rtl);
   $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
-  // 方向不同，翻页方向键不同：竖排左/下为下一页，横排右/下为下一页。
-  $('btn-prev').title = state.rtl ? '上一页（→ / ↑）' : '上一页（← / ↑）';
-  $('btn-next').title = state.rtl ? '下一页（← / ↓）' : '下一页（→ / ↓）';
+  updateNavButtonTitles();
   await applyTocPosition();
   if (state.tocItems) renderToc(state.tocItems);
   resetZoomState();
@@ -959,8 +978,7 @@ async function loadPdfData(path, name, epoch) {
   $('btn-reading').classList.add('active');
   // 竖排按高度适应、横排按宽度适应，按钮提示随排版方向切换。
   $('btn-fit').title = state.rtl ? '适应高度' : '适应宽度';
-  $('btn-prev').title = state.rtl ? '上一页（→ / ↑）' : '上一页（← / ↑）';
-  $('btn-next').title = state.rtl ? '下一页（← / ↓）' : '下一页（→ / ↓）';
+  updateNavButtonTitles();
 
   // 切到阅读器视图后再取尺寸：从书架打开时 reader 仍隐藏，此时 clientWidth/Height 为 0，
   // 会得到 null 的 fitScale，且竖排模式下 scrollWidth=0 导致初始滚动停在最左端（=最后一页）。
@@ -3442,8 +3460,13 @@ function colScrollTo(pageNo, col) {
   const prect = wrap.getBoundingClientRect();
   const colCenterX = prect.left + ((col.x0 + col.x1) / 2) * scale;
   const colTop = prect.top + (vp1.height - col.y1) * scale;
-  const targetLeft = Math.max(0, Math.min(viewer.scrollWidth - viewer.clientWidth,
-    viewer.scrollLeft + (colCenterX - (vrect.left + vrect.width / 2))));
+  // 整页在横向已经完全可见（如适应高度的双页合拍刻本）时不要再横向滚动去居中单列，
+  // 否则会把前一页移进视口右侧，导致页码被读成上一页、自动高亮也跟着跳页。
+  const pageFitsX = prect.left >= vrect.left - 1 && prect.right <= vrect.right + 1;
+  const targetLeft = pageFitsX
+    ? viewer.scrollLeft
+    : Math.max(0, Math.min(viewer.scrollWidth - viewer.clientWidth,
+        viewer.scrollLeft + (colCenterX - (vrect.left + vrect.width / 2))));
   const targetTop = Math.max(0, Math.min(viewer.scrollHeight - viewer.clientHeight,
     viewer.scrollTop + (colTop - vrect.top - 24)));
   animateViewerScroll(targetLeft, targetTop);
@@ -5627,7 +5650,12 @@ function bindEvents() {
       return;
     }
     if (e.altKey) return;
-    // Shift + ↑/↓ 保留列/行导航（竖排按列、横排按行；旧版直接用 ↑/↓）。
+    // 竖排开启高亮时：←/→ 移动当前列高亮（阅读顺序：左=下一列，右=上一列），↑/↓ 翻页。
+    if (state.rtl && state.highlightOn && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      colNavigate(e.key === 'ArrowLeft' ? 1 : -1);
+      return;
+    }
     if (e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault();
       const d = e.key === 'ArrowDown' ? 1 : -1;
